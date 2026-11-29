@@ -93,4 +93,4 @@ Generate a pre-commit draft from your staged diff with `lxp draft-lore`.
 
 ## License
 
-Dual-licensed under [MIT](LICENSES/MIT.txt) or [Apache-2.0](LICENSES/Apache-2.0.txt) (`MIT OR Apache-2.0`).
+Licensed under [Apache-2.0](LICENSE).
