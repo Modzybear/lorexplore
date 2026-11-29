@@ -19,7 +19,9 @@ from lorexplore.engine import LoreEngine
 _FILE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8})(?::\d+(?:-\d+)?)?"
 )
-# Match standalone 7-40 char lowercase hex commit SHAs (backticked or word-bounded)
+# Match backticked 7-40 char hex SHAs (including all-digit SHAs like `37524172`)
+_BACKTICK_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`")
+# Match standalone unbackticked 7-40 char lowercase hex commit SHAs
 _SHA_RE = re.compile(r"(?<![A-Fa-f0-9])([0-9a-f]{7,40})(?![A-Fa-f0-9])")
 
 
@@ -123,12 +125,17 @@ def extract_cited_paths(text: str) -> list[str]:
 
 
 def extract_cited_shas(text: str) -> list[str]:
-    """Extract unique 7-40 char hex commit SHAs (filtering pure decimal numbers)."""
+    """Extract unique 7-40 char hex commit SHAs (backticked unconditionally; mixed hex in prose)."""
     seen: list[str] = []
     seen_set: set[str] = set()
+    for m in _BACKTICK_SHA_RE.finditer(text):
+        tok = m.group(1).lower()
+        if tok not in seen_set:
+            seen_set.add(tok)
+            seen.append(tok)
     for m in _SHA_RE.finditer(text):
         tok = m.group(1).lower()
-        # Require at least one digit AND one a-f hex letter to avoid false matches on English/numbers
+        # In unbackticked prose, require at least one digit AND one a-f letter to skip English/numbers
         if tok.isdigit() or tok.isalpha():
             continue
         if tok not in seen_set:

@@ -75,12 +75,23 @@ def _is_permissive(license_str: str) -> bool:
 def _extract_req_name(req: str) -> str | None:
     if "extra ==" in req or "extra==" in req:
         return None
-    if "sys_platform ==" in req and sys.platform not in req:
-        return None
-    if "platform_system ==" in req and "Windows" in req and sys.platform != "win32":
-        return None
-    m = _REQ_NAME_RE.match(req)
-    return m.group(1) if m else None
+    # Evaluate PEP 508 environment markers accurately when `packaging` is installed
+    try:
+        from packaging.requirements import Requirement
+
+        parsed = Requirement(req)
+        if parsed.marker is not None and not parsed.marker.evaluate():
+            return None
+        return parsed.name
+    except Exception:
+        if "sys_platform ==" in req and sys.platform not in req:
+            return None
+        if "platform_system ==" in req and "Windows" in req and sys.platform != "win32":
+            return None
+        if 'python_version < "3.11"' in req or "python_version < '3.11'" in req:
+            return None
+        m = _REQ_NAME_RE.match(req)
+        return m.group(1) if m else None
 
 
 def audit_runtime_licenses(

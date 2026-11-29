@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import resource
 import statistics
 import sys
 import time
@@ -31,6 +30,12 @@ from typing import Any
 
 from lorexplore.engine import LoreEngine
 from lorexplore.models import RequestContext
+
+_resource: Any = None
+try:
+    import resource as _resource
+except ImportError:  # Windows has no POSIX `resource` module
+    _resource = None
 
 
 @dataclass(frozen=True)
@@ -206,7 +211,9 @@ def extract_ranked_candidates(tool: str, res: dict[str, Any]) -> list[str]:
 
 
 def _get_peak_rss_mb() -> float:
-    usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if _resource is None:
+        return 0.0
+    usage = float(_resource.getrusage(_resource.RUSAGE_SELF).ru_maxrss)
     # macOS reports bytes; Linux reports KiB
     if sys.platform == "darwin":
         return round(usage / (1024.0 * 1024.0), 2)
