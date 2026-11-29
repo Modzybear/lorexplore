@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# lorexplore local index & eval artifacts
+*.db
+*.db-wal
+*.db-shm
+sbom.json
+release_notes.md
+requirements-audit.txt

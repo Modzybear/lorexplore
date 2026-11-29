@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  static-and-compliance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+      - run: uv sync --group dev
+      - name: Ruff lint & format check
+        run: |
+          uv run ruff check src tests evals scripts
+          uv run ruff format --check src tests evals scripts
+      - name: Mypy strict type check
+        run: uv run mypy --config-file pyproject.toml -n auto src evals scripts
+      - name: Bandit SAST scan
+        run: uv run bandit -c pyproject.toml -r src scripts -q
+      - name: Runtime permissive license allowlist
+        run: uv run python scripts/check_licenses.py
+      - name: Export runtime requirements for CVE audit
+        run: uv pip compile pyproject.toml -o requirements-audit.txt
+      - name: Dependency CVE audit (pip-audit)
+        uses: pypa/gh-action-pip-audit@1220774d901786e6f652ae159f7b6bc8fea6d266 # v1.1.0
+        with:
+          inputs: requirements-audit.txt
+
+  typecheck-ty-advisory:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv sync --group dev
+      - name: Advisory Astral ty check (beta)
+        run: uvx ty check src
+
+  test-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.13", "3.14"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - run: uv sync --group dev
+      - name: Run unit, polyglot, Tier A/B & Hypothesis fuzz tests
+        run: uv run pytest --cov=lorexplore --cov-fail-under=85 tests/
+
+  perf-and-mem-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+      - run: uv sync --group dev
+      - name: Tier A latency (<=50 ms p95) & Peak RSS (<=150 MB) gate
+        run: uv run pytest -v tests/test_eval_tier_a.py
+      - name: CLI cold-start import hygiene check
+        run: uv run pytest -v -k "lazy_group or defers_treesitter" tests/

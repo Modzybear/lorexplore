@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Smoke-test wheel execution via uvx
+        run: uvx --from dist/*.whl lorexplore --version
+      - name: Generate CycloneDX SBOM
+        run: uvx cyclonedx-py environment --of JSON -o sbom.json
+      - name: Generate release notes via git-cliff
+        run: uvx git-cliff --latest --strip header -o release_notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: |
+            dist/*
+            sbom.json
+            release_notes.md
+
+  publish-pypi:
+    needs: build-and-sbom
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist-bundle
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Publish via PyPI OIDC Trusted Publishing
+        run: uv publish dist-bundle/dist/*
+
+  github-release:
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist-bundle
+      - name: Create GitHub Release with SBOM & notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PRERELEASE_FLAG=""
+          case "${GITHUB_REF_NAME}" in
+            *a*|*b*|*rc*) PRERELEASE_FLAG="--prerelease" ;;
+          esac
+          gh release create "${GITHUB_REF_NAME}" dist-bundle/dist/* dist-bundle/sbom.json \
+            ${PRERELEASE_FLAG} \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file dist-bundle/release_notes.md
