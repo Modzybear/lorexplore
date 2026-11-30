@@ -15,10 +15,11 @@ Every pull request must pass:
 ```bash
 uv run ruff check src tests evals scripts
 uv run ruff format --check src tests evals scripts
+uv run complexipy
 uv run mypy --config-file pyproject.toml -n auto src evals scripts
 uv run bandit -c pyproject.toml -r src scripts -q
 uv run python scripts/check_licenses.py
-uv run pytest --cov=lorexplore --cov-fail-under=85 tests/
+uv run pytest --cov=lorexplore --cov-branch --cov-fail-under=90 tests/
 ```
 
 ## Conventions

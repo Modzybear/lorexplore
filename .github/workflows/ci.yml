@@ -19,10 +19,12 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --group dev
-      - name: Ruff lint & format check
+      - name: Ruff lint, format & cyclomatic complexity check
         run: |
           uv run ruff check src tests evals scripts
           uv run ruff format --check src tests evals scripts
+      - name: Cognitive complexity scan (complexipy <= 15)
+        run: uv run complexipy
       - name: Mypy strict type check
         run: uv run mypy --config-file pyproject.toml -n auto src evals scripts
       - name: Bandit SAST scan
@@ -61,7 +63,7 @@ jobs:
           enable-cache: true
       - run: uv sync --group dev
       - name: Run unit, polyglot, Tier A/B & Hypothesis fuzz tests
-        run: uv run pytest --cov=lorexplore --cov-fail-under=85 tests/
+        run: uv run pytest --cov=lorexplore --cov-branch --cov-fail-under=90 tests/
 
   perf-and-mem-gate:
     runs-on: ubuntu-latest

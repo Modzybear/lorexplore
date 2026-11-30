@@ -13,6 +13,7 @@ import ast
 import contextlib
 import hashlib
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -153,6 +154,38 @@ def _format_py_func_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return f"{prefix}{node.name}({_format_py_args(node.args)}){ret}"
 
 
+def _resolve_attr_call(
+    base: str, attr: str, import_map: dict[str, str], class_fqname: str | None
+) -> tuple[str | None, str]:
+    if base == "self" and class_fqname:
+        return f"{class_fqname}.{attr}", "EXTRACTED"
+    if base in import_map:
+        return f"{import_map[base]}.{attr}", "EXTRACTED"
+    if len(attr) > 2 and attr not in _COMMON_METHOD_NOISE:
+        return attr, "HEURISTIC"
+    return None, "HEURISTIC"
+
+
+def _resolve_call_target(
+    func: ast.expr,
+    local_symbols: set[str],
+    import_map: dict[str, str],
+    class_fqname: str | None,
+) -> tuple[str | None, str]:
+    if isinstance(func, ast.Name):
+        name = func.id
+        if name in import_map:
+            return import_map[name], "EXTRACTED"
+        if name in local_symbols:
+            return name, "EXTRACTED"
+        if len(name) > 2 and name not in _PY_BUILTINS:
+            return name, "HEURISTIC"
+        return None, "HEURISTIC"
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return _resolve_attr_call(func.value.id, func.attr, import_map, class_fqname)
+    return None, "HEURISTIC"
+
+
 def _extract_calls_from_node(
     node: ast.AST,
     src_fqname: str,
@@ -169,33 +202,7 @@ def _extract_calls_from_node(
     for child in ast.walk(node):
         if not isinstance(child, ast.Call):
             continue
-        func = child.func
-        dst: str | None = None
-        conf = "HEURISTIC"
-        if isinstance(func, ast.Name):
-            name = func.id
-            if name in import_map:
-                dst = import_map[name]
-                conf = "EXTRACTED"
-            elif name in local_symbols:
-                dst = name
-                conf = "EXTRACTED"
-            elif len(name) > 2 and name not in _PY_BUILTINS:
-                dst = name
-                conf = "HEURISTIC"
-        elif isinstance(func, ast.Attribute):
-            attr = func.attr
-            if isinstance(func.value, ast.Name):
-                base = func.value.id
-                if base == "self" and class_fqname:
-                    dst = f"{class_fqname}.{attr}"
-                    conf = "EXTRACTED"
-                elif base in import_map:
-                    dst = f"{import_map[base]}.{attr}"
-                    conf = "EXTRACTED"
-                elif len(attr) > 2 and attr not in _COMMON_METHOD_NOISE:
-                    dst = attr
-                    conf = "HEURISTIC"
+        dst, conf = _resolve_call_target(child.func, local_symbols, import_map, class_fqname)
         if dst and dst != src_fqname and (dst, edge_kind) not in seen:
             seen.add((dst, edge_kind))
             edges.append(
@@ -295,12 +302,180 @@ _COMMON_METHOD_NOISE = frozenset(
 )
 
 
+def _collect_import_from(
+    node: ast.ImportFrom,
+    mod_fq: str,
+    import_map: dict[str, str],
+    add_imp: Callable[[str], None],
+) -> None:
+    base_mod = node.module or ""
+    if node.level > 0:
+        pkg_parts = mod_fq.split(".")[: -node.level]
+        base_mod = ".".join([*pkg_parts, base_mod]).strip(".")
+    for alias in node.names:
+        if alias.name == "*":
+            add_imp(base_mod)
+            continue
+        target = f"{base_mod}.{alias.name}" if base_mod else alias.name
+        import_map[alias.asname or alias.name] = target
+        add_imp(target)
+
+
+def _collect_python_imports(
+    tree: ast.Module, mod_fq: str, rel_path: str
+) -> tuple[dict[str, str], list[EdgeRecord]]:
+    import_map: dict[str, str] = {}
+    edges: list[EdgeRecord] = []
+    seen_imports: set[str] = set()
+
+    def _add_imp(dst: str) -> None:
+        if dst and dst not in seen_imports:
+            seen_imports.add(dst)
+            edges.append(
+                EdgeRecord(
+                    src_fqname=mod_fq,
+                    src_file_path=rel_path,
+                    dst_fqname=dst,
+                    kind="IMPORTS",
+                    confidence="EXTRACTED",
+                )
+            )
+
+    for walk_node in ast.walk(tree):
+        if isinstance(walk_node, ast.Import):
+            for alias in walk_node.names:
+                import_map[alias.asname or alias.name.split(".")[0]] = alias.name
+                _add_imp(alias.name)
+        elif isinstance(walk_node, ast.ImportFrom):
+            _collect_import_from(walk_node, mod_fq, import_map, _add_imp)
+    return import_map, edges
+
+
+def _extract_python_func(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    fq: str,
+    kind: str,
+    rel_path: str,
+    lines: list[str],
+    local_symbols: set[str],
+    import_map: dict[str, str],
+    is_test: bool,
+    class_fqname: str | None = None,
+) -> tuple[SymbolRecord, list[EdgeRecord]]:
+    start = node.lineno
+    end = getattr(node, "end_lineno", start) or start
+    src_slice = "\n".join(lines[start - 1 : end])
+    sym = SymbolRecord(
+        file_path=rel_path,
+        fqname=fq,
+        name=node.name,
+        kind=kind,
+        signature=_format_py_func_sig(node),
+        doc_summary=_first_doc_line(ast.get_docstring(node)),
+        start_line=start,
+        end_line=end,
+        ast_hash=_sha256_short(src_slice),
+    )
+    edges = _extract_calls_from_node(
+        node, fq, rel_path, local_symbols, import_map, is_test, class_fqname=class_fqname
+    )
+    return sym, edges
+
+
+def _extract_python_class(
+    node: ast.ClassDef,
+    *,
+    mod_fq: str,
+    rel_path: str,
+    lines: list[str],
+    local_symbols: set[str],
+    import_map: dict[str, str],
+    is_test: bool,
+) -> tuple[list[SymbolRecord], list[EdgeRecord]]:
+    cls_fq = f"{mod_fq}.{node.name}"
+    symbols: list[SymbolRecord] = []
+    edges: list[EdgeRecord] = []
+    base_names: list[str] = []
+    for b in node.bases:
+        try:
+            b_str = ast.unparse(b)
+        except Exception:
+            b_str = ""
+        if b_str:
+            base_names.append(b_str)
+            edges.append(
+                EdgeRecord(
+                    src_fqname=cls_fq,
+                    src_file_path=rel_path,
+                    dst_fqname=import_map.get(b_str, b_str),
+                    kind="INHERITS",
+                    confidence="EXTRACTED",
+                )
+            )
+    bases_str = f"({', '.join(base_names)})" if base_names else ""
+    start = node.lineno
+    end = getattr(node, "end_lineno", start) or start
+    symbols.append(
+        SymbolRecord(
+            file_path=rel_path,
+            fqname=cls_fq,
+            name=node.name,
+            kind="class",
+            signature=f"class {node.name}{bases_str}",
+            doc_summary=_first_doc_line(ast.get_docstring(node)),
+            start_line=start,
+            end_line=end,
+            ast_hash=_sha256_short("\n".join(lines[start - 1 : end])),
+        )
+    )
+    for item in node.body:
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            m_sym, m_edges = _extract_python_func(
+                item,
+                fq=f"{cls_fq}.{item.name}",
+                kind="method",
+                rel_path=rel_path,
+                lines=lines,
+                local_symbols=local_symbols,
+                import_map=import_map,
+                is_test=is_test,
+                class_fqname=cls_fq,
+            )
+            symbols.append(m_sym)
+            edges.extend(m_edges)
+    return symbols, edges
+
+
+def _extract_python_constant(
+    node: ast.Assign, mod_fq: str, rel_path: str, lines: list[str]
+) -> SymbolRecord | None:
+    if len(node.targets) != 1:
+        return None
+    tgt = node.targets[0]
+    if not (isinstance(tgt, ast.Name) and tgt.id.isupper() and len(tgt.id) >= 3):
+        return None
+    start = node.lineno
+    end = getattr(node, "end_lineno", start) or start
+    line_preview = lines[start - 1].strip()[:120] if start - 1 < len(lines) else tgt.id
+    return SymbolRecord(
+        file_path=rel_path,
+        fqname=f"{mod_fq}.{tgt.id}",
+        name=tgt.id,
+        kind="constant",
+        signature=line_preview,
+        doc_summary="",
+        start_line=start,
+        end_line=end,
+        ast_hash=_sha256_short(line_preview),
+    )
+
+
 def _parse_python(rel_path: str, content: str, file_rec: FileRecord) -> ParsedFile:
     parsed = ParsedFile(file=file_rec)
     try:
         tree = ast.parse(content, filename=rel_path)
     except SyntaxError:
-        # Error-tolerant fallback for half-edited dirty Python files via tree-sitter-python
         from .ts_parser import parse_with_treesitter
 
         ts_res = parse_with_treesitter(rel_path, content, file_rec)
@@ -310,7 +485,6 @@ def _parse_python(rel_path: str, content: str, file_rec: FileRecord) -> ParsedFi
 
     mod_fq = _module_fqname(rel_path)
     lines = content.splitlines()
-    mod_doc = _first_doc_line(ast.get_docstring(tree))
     parsed.symbols.append(
         SymbolRecord(
             file_path=rel_path,
@@ -318,186 +492,51 @@ def _parse_python(rel_path: str, content: str, file_rec: FileRecord) -> ParsedFi
             name=Path(rel_path).stem,
             kind="module",
             signature=f"module {mod_fq}",
-            doc_summary=mod_doc,
+            doc_summary=_first_doc_line(ast.get_docstring(tree)),
             start_line=1,
             end_line=max(1, len(lines)),
             ast_hash=_sha256_short(content[:2048]),
         )
     )
 
-    # First pass: collect local top-level names and ALL imports (including lazy/try/test imports)
-    import_map: dict[str, str] = {}
-    local_symbols: set[str] = set()
-    seen_imports: set[str] = set()
+    local_symbols = {
+        stmt.name
+        for stmt in tree.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    import_map, imp_edges = _collect_python_imports(tree, mod_fq, rel_path)
+    parsed.edges.extend(imp_edges)
 
-    for stmt in tree.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            local_symbols.add(stmt.name)
-
-    for walk_node in ast.walk(tree):
-        if isinstance(walk_node, ast.Import):
-            for alias in walk_node.names:
-                local_name = alias.asname or alias.name.split(".")[0]
-                import_map[local_name] = alias.name
-                if alias.name not in seen_imports:
-                    seen_imports.add(alias.name)
-                    parsed.edges.append(
-                        EdgeRecord(
-                            src_fqname=mod_fq,
-                            src_file_path=rel_path,
-                            dst_fqname=alias.name,
-                            kind="IMPORTS",
-                            confidence="EXTRACTED",
-                        )
-                    )
-        elif isinstance(walk_node, ast.ImportFrom):
-            base_mod = walk_node.module or ""
-            if walk_node.level > 0:
-                pkg_parts = mod_fq.split(".")[: -walk_node.level]
-                base_mod = ".".join([*pkg_parts, base_mod]).strip(".")
-            for alias in walk_node.names:
-                if alias.name == "*":
-                    if base_mod and base_mod not in seen_imports:
-                        seen_imports.add(base_mod)
-                        parsed.edges.append(
-                            EdgeRecord(
-                                src_fqname=mod_fq,
-                                src_file_path=rel_path,
-                                dst_fqname=base_mod,
-                                kind="IMPORTS",
-                                confidence="EXTRACTED",
-                            )
-                        )
-                    continue
-                target = f"{base_mod}.{alias.name}" if base_mod else alias.name
-                local_name = alias.asname or alias.name
-                import_map[local_name] = target
-                if target not in seen_imports:
-                    seen_imports.add(target)
-                    parsed.edges.append(
-                        EdgeRecord(
-                            src_fqname=mod_fq,
-                            src_file_path=rel_path,
-                            dst_fqname=target,
-                            kind="IMPORTS",
-                            confidence="EXTRACTED",
-                        )
-                    )
-
-    # Second pass: extract classes, methods, functions, and top-level constants
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            fq = f"{mod_fq}.{node.name}"
-            sig = _format_py_func_sig(node)
-            start = node.lineno
-            end = getattr(node, "end_lineno", start) or start
-            src_slice = "\n".join(lines[start - 1 : end])
-            parsed.symbols.append(
-                SymbolRecord(
-                    file_path=rel_path,
-                    fqname=fq,
-                    name=node.name,
-                    kind="function",
-                    signature=sig,
-                    doc_summary=_first_doc_line(ast.get_docstring(node)),
-                    start_line=start,
-                    end_line=end,
-                    ast_hash=_sha256_short(src_slice),
-                )
+            sym, edges = _extract_python_func(
+                node,
+                fq=f"{mod_fq}.{node.name}",
+                kind="function",
+                rel_path=rel_path,
+                lines=lines,
+                local_symbols=local_symbols,
+                import_map=import_map,
+                is_test=file_rec.is_test,
             )
-            parsed.edges.extend(
-                _extract_calls_from_node(node, fq, rel_path, local_symbols, import_map, file_rec.is_test)
-            )
+            parsed.symbols.append(sym)
+            parsed.edges.extend(edges)
         elif isinstance(node, ast.ClassDef):
-            cls_fq = f"{mod_fq}.{node.name}"
-            bases_str = ""
-            if node.bases:
-                base_names: list[str] = []
-                for b in node.bases:
-                    try:
-                        b_str = ast.unparse(b)
-                    except Exception:
-                        b_str = ""
-                    if b_str:
-                        base_names.append(b_str)
-                        resolved = import_map.get(b_str, b_str)
-                        parsed.edges.append(
-                            EdgeRecord(
-                                src_fqname=cls_fq,
-                                src_file_path=rel_path,
-                                dst_fqname=resolved,
-                                kind="INHERITS",
-                                confidence="EXTRACTED",
-                            )
-                        )
-                if base_names:
-                    bases_str = f"({', '.join(base_names)})"
-            start = node.lineno
-            end = getattr(node, "end_lineno", start) or start
-            src_slice = "\n".join(lines[start - 1 : end])
-            parsed.symbols.append(
-                SymbolRecord(
-                    file_path=rel_path,
-                    fqname=cls_fq,
-                    name=node.name,
-                    kind="class",
-                    signature=f"class {node.name}{bases_str}",
-                    doc_summary=_first_doc_line(ast.get_docstring(node)),
-                    start_line=start,
-                    end_line=end,
-                    ast_hash=_sha256_short(src_slice),
-                )
+            c_syms, c_edges = _extract_python_class(
+                node,
+                mod_fq=mod_fq,
+                rel_path=rel_path,
+                lines=lines,
+                local_symbols=local_symbols,
+                import_map=import_map,
+                is_test=file_rec.is_test,
             )
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    m_fq = f"{cls_fq}.{item.name}"
-                    m_start = item.lineno
-                    m_end = getattr(item, "end_lineno", m_start) or m_start
-                    m_slice = "\n".join(lines[m_start - 1 : m_end])
-                    parsed.symbols.append(
-                        SymbolRecord(
-                            file_path=rel_path,
-                            fqname=m_fq,
-                            name=item.name,
-                            kind="method",
-                            signature=_format_py_func_sig(item),
-                            doc_summary=_first_doc_line(ast.get_docstring(item)),
-                            start_line=m_start,
-                            end_line=m_end,
-                            ast_hash=_sha256_short(m_slice),
-                        )
-                    )
-                    parsed.edges.extend(
-                        _extract_calls_from_node(
-                            item,
-                            m_fq,
-                            rel_path,
-                            local_symbols,
-                            import_map,
-                            file_rec.is_test,
-                            class_fqname=cls_fq,
-                        )
-                    )
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
-            tgt = node.targets[0]
-            if isinstance(tgt, ast.Name) and tgt.id.isupper() and len(tgt.id) >= 3:
-                start = node.lineno
-                end = getattr(node, "end_lineno", start) or start
-                line_preview = lines[start - 1].strip()[:120] if start - 1 < len(lines) else tgt.id
-                parsed.symbols.append(
-                    SymbolRecord(
-                        file_path=rel_path,
-                        fqname=f"{mod_fq}.{tgt.id}",
-                        name=tgt.id,
-                        kind="constant",
-                        signature=line_preview,
-                        doc_summary="",
-                        start_line=start,
-                        end_line=end,
-                        ast_hash=_sha256_short(line_preview),
-                    )
-                )
-
+            parsed.symbols.extend(c_syms)
+            parsed.edges.extend(c_edges)
+        elif isinstance(node, ast.Assign):
+            const_sym = _extract_python_constant(node, mod_fq, rel_path, lines)
+            if const_sym is not None:
+                parsed.symbols.append(const_sym)
     return parsed
 
 
@@ -512,32 +551,38 @@ _RUST_DEF_RE = re.compile(
 _GO_DEF_RE = re.compile(r"^(func|type)\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)")
 
 
+def _parse_markdown_sections(rel_path: str, lines: list[str]) -> list[SymbolRecord]:
+    headings: list[tuple[int, str]] = []
+    for idx, line in enumerate(lines, start=1):
+        m = _MD_HEADING_RE.match(line)
+        if m:
+            headings.append((idx, m.group(2).strip()))
+    symbols: list[SymbolRecord] = []
+    for i, (start, title) in enumerate(headings):
+        end = headings[i + 1][0] - 1 if i + 1 < len(headings) else max(start, len(lines))
+        slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")[:48]
+        symbols.append(
+            SymbolRecord(
+                file_path=rel_path,
+                fqname=f"{rel_path}#{slug}",
+                name=title[:80],
+                kind="section",
+                signature=lines[start - 1].strip()[:120],
+                doc_summary="",
+                start_line=start,
+                end_line=end,
+                ast_hash=_sha256_short(lines[start - 1]),
+            )
+        )
+    return symbols
+
+
 def _parse_generic(rel_path: str, content: str, file_rec: FileRecord) -> ParsedFile:
     parsed = ParsedFile(file=file_rec)
     lines = content.splitlines()
     lang = file_rec.lang
     if lang == "markdown":
-        headings: list[tuple[int, str]] = []
-        for idx, line in enumerate(lines, start=1):
-            m = _MD_HEADING_RE.match(line)
-            if m:
-                headings.append((idx, m.group(2).strip()))
-        for i, (start, title) in enumerate(headings):
-            end = headings[i + 1][0] - 1 if i + 1 < len(headings) else max(start, len(lines))
-            slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")[:48]
-            parsed.symbols.append(
-                SymbolRecord(
-                    file_path=rel_path,
-                    fqname=f"{rel_path}#{slug}",
-                    name=title[:80],
-                    kind="section",
-                    signature=lines[start - 1].strip()[:120],
-                    doc_summary="",
-                    start_line=start,
-                    end_line=end,
-                    ast_hash=_sha256_short(lines[start - 1]),
-                )
-            )
+        parsed.symbols.extend(_parse_markdown_sections(rel_path, lines))
         return parsed
 
     pattern = {
@@ -547,25 +592,27 @@ def _parse_generic(rel_path: str, content: str, file_rec: FileRecord) -> ParsedF
         "rust": _RUST_DEF_RE,
         "go": _GO_DEF_RE,
     }.get(lang)
-    if pattern:
-        for idx, line in enumerate(lines, start=1):
-            m = pattern.match(line.strip())
-            if m:
-                name = m.group(m.lastindex or 1)
-                kind = m.group(1) if (m.lastindex or 1) >= 2 else "function"
-                parsed.symbols.append(
-                    SymbolRecord(
-                        file_path=rel_path,
-                        fqname=f"{rel_path}::{name}",
-                        name=name,
-                        kind=kind,
-                        signature=line.strip()[:140],
-                        doc_summary="",
-                        start_line=idx,
-                        end_line=min(len(lines), idx + 20),
-                        ast_hash=_sha256_short(line),
-                    )
-                )
+    if not pattern:
+        return parsed
+    for idx, line in enumerate(lines, start=1):
+        m = pattern.match(line.strip())
+        if not m:
+            continue
+        name = m.group(m.lastindex or 1)
+        kind = m.group(1) if (m.lastindex or 1) >= 2 else "function"
+        parsed.symbols.append(
+            SymbolRecord(
+                file_path=rel_path,
+                fqname=f"{rel_path}::{name}",
+                name=name,
+                kind=kind,
+                signature=line.strip()[:140],
+                doc_summary="",
+                start_line=idx,
+                end_line=min(len(lines), idx + 20),
+                ast_hash=_sha256_short(line),
+            )
+        )
     return parsed
 
 
@@ -594,14 +641,47 @@ def parse_file(rel_path: str, content: str) -> ParsedFile:
     return _parse_generic(rel_path, content, file_rec)
 
 
+def _render_py_class_skeleton(node: ast.ClassDef) -> list[str]:
+    bases = ""
+    if node.bases:
+        with contextlib.suppress(Exception):
+            bases = "(" + ", ".join(ast.unparse(b) for b in node.bases) + ")"
+    lines = [f"L{node.lineno}: class {node.name}{bases}:"]
+    doc = _first_doc_line(ast.get_docstring(node))
+    if doc:
+        lines.append(f'    """{doc}"""')
+    lines.extend(
+        f"    L{item.lineno}: {_format_py_func_sig(item)}: ..."
+        for item in node.body
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+    )
+    return lines
+
+
+def _render_py_node_skeleton(node: ast.stmt) -> list[str]:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        lines = [f"L{node.lineno}: {_format_py_func_sig(node)}:"]
+        doc = _first_doc_line(ast.get_docstring(node))
+        if doc:
+            lines.append(f'    """{doc}"""')
+        lines.append("    ...")
+        return lines
+    if isinstance(node, ast.ClassDef):
+        return _render_py_class_skeleton(node)
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        tgt = node.targets[0]
+        if isinstance(tgt, ast.Name) and tgt.id.isupper() and len(tgt.id) >= 3:
+            return [f"L{node.lineno}: {tgt.id} = ..."]
+    return []
+
+
 def render_skeleton(rel_path: str, content: str) -> str:
     """Render an ultra-compact signature + docstring skeleton (~70% token savings)."""
     lang = detect_lang(rel_path) or "text"
     if lang != "python":
         parsed = parse_file(rel_path, content)
         if not parsed.symbols:
-            preview = "\n".join(content.splitlines()[:25])
-            return preview
+            return "\n".join(content.splitlines()[:25])
         return "\n".join(f"L{s.start_line}: {s.signature}" for s in parsed.symbols)
 
     try:
@@ -614,26 +694,5 @@ def render_skeleton(rel_path: str, content: str) -> str:
     if mod_doc:
         out.append(f'"""{mod_doc}"""')
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            out.append(f"L{node.lineno}: {_format_py_func_sig(node)}:")
-            doc = _first_doc_line(ast.get_docstring(node))
-            if doc:
-                out.append(f'    """{doc}"""')
-            out.append("    ...")
-        elif isinstance(node, ast.ClassDef):
-            bases = ""
-            if node.bases:
-                with contextlib.suppress(Exception):
-                    bases = "(" + ", ".join(ast.unparse(b) for b in node.bases) + ")"
-            out.append(f"L{node.lineno}: class {node.name}{bases}:")
-            doc = _first_doc_line(ast.get_docstring(node))
-            if doc:
-                out.append(f'    """{doc}"""')
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    out.append(f"    L{item.lineno}: {_format_py_func_sig(item)}: ...")
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
-            tgt = node.targets[0]
-            if isinstance(tgt, ast.Name) and tgt.id.isupper() and len(tgt.id) >= 3:
-                out.append(f"L{node.lineno}: {tgt.id} = ...")
+        out.extend(_render_py_node_skeleton(node))
     return "\n".join(out)

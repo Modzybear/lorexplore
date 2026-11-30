@@ -72,10 +72,20 @@ def _is_permissive(license_str: str) -> bool:
     return any(tok in upper for tok in _ALLOWED_TOKENS)
 
 
+def _fallback_req_name(req: str) -> str | None:
+    if "sys_platform ==" in req and sys.platform not in req:
+        return None
+    if "platform_system ==" in req and "Windows" in req and sys.platform != "win32":
+        return None
+    if 'python_version < "3.11"' in req or "python_version < '3.11'" in req:
+        return None
+    m = _REQ_NAME_RE.match(req)
+    return m.group(1) if m else None
+
+
 def _extract_req_name(req: str) -> str | None:
     if "extra ==" in req or "extra==" in req:
         return None
-    # Evaluate PEP 508 environment markers accurately when `packaging` is installed
     try:
         from packaging.requirements import Requirement
 
@@ -84,14 +94,14 @@ def _extract_req_name(req: str) -> str | None:
             return None
         return parsed.name
     except Exception:
-        if "sys_platform ==" in req and sys.platform not in req:
-            return None
-        if "platform_system ==" in req and "Windows" in req and sys.platform != "win32":
-            return None
-        if 'python_version < "3.11"' in req or "python_version < '3.11'" in req:
-            return None
-        m = _REQ_NAME_RE.match(req)
-        return m.group(1) if m else None
+        return _fallback_req_name(req)
+
+
+def _enqueue_requires(reqs: list[str], visited: set[str], queue: deque[str]) -> None:
+    for req in reqs:
+        dep = _extract_req_name(req)
+        if dep and dep.lower().replace("_", "-") not in visited:
+            queue.append(dep)
 
 
 def audit_runtime_licenses(
@@ -100,7 +110,6 @@ def audit_runtime_licenses(
     """Audit direct & transitive runtime dependencies declared in `pyproject.toml`."""
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     project = data.get("project", {})
-    direct_reqs: list[str] = list(project.get("dependencies", []))
     root_name = str(project.get("name", "lorexplore"))
     root_ver = str(project.get("version", "0.0.0"))
     root_lic = str(project.get("license", "UNKNOWN"))
@@ -112,10 +121,7 @@ def audit_runtime_licenses(
 
     visited: set[str] = {root_name.lower().replace("_", "-")}
     queue: deque[str] = deque()
-    for req in direct_reqs:
-        dep = _extract_req_name(req)
-        if dep:
-            queue.append(dep)
+    _enqueue_requires(list(project.get("dependencies", [])), visited, queue)
 
     while queue:
         pkg = queue.popleft()
@@ -135,11 +141,7 @@ def audit_runtime_licenses(
         rows.append((dist_name, dist.version, lic, ok))
         if not ok:
             violations.append(f"{dist_name}=={dist.version}: disallowed/unknown license {lic!r}")
-
-        for req in dist.requires or []:
-            dep = _extract_req_name(req)
-            if dep and dep.lower().replace("_", "-") not in visited:
-                queue.append(dep)
+        _enqueue_requires(list(dist.requires or []), visited, queue)
 
     return sorted(rows, key=lambda r: r[0].lower()), violations
 

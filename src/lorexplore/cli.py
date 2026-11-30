@@ -18,6 +18,19 @@ from typing import TYPE_CHECKING, Any
 import click
 
 from . import __version__
+from .cli_format import (
+    fmt_draft_lore,
+    fmt_history,
+    fmt_impact,
+    fmt_locate,
+    fmt_read,
+    fmt_stale,
+    fmt_sync,
+    fmt_timeline,
+    fmt_trace,
+    fmt_why,
+    meta_footer,
+)
 
 if TYPE_CHECKING:
     from .engine import LoreEngine
@@ -34,7 +47,6 @@ class LazyGroup(click.Group):
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
-        # Mapping: cmd_name -> ("pkg.module:attr_name", "short help text")
         self.lazy_subcommands: dict[str, tuple[str, str]] = lazy_subcommands or {}
 
     def list_commands(self, ctx: click.Context) -> list[str]:
@@ -57,21 +69,18 @@ class LazyGroup(click.Group):
         commands: list[tuple[str, str]] = []
         for subcommand in self.list_commands(ctx):
             if subcommand in self.lazy_subcommands:
-                _, short_help = self.lazy_subcommands[subcommand]
-                commands.append((subcommand, short_help))
+                commands.append((subcommand, self.lazy_subcommands[subcommand][1]))
                 continue
             cmd = super().get_command(ctx, subcommand)
-            if cmd is None or cmd.hidden:
-                continue
-            commands.append((subcommand, cmd.get_short_help_str(limit=formatter.width)))
+            if cmd is not None and not cmd.hidden:
+                commands.append((subcommand, cmd.get_short_help_str(limit=formatter.width)))
 
         if commands:
             limit = formatter.width - 6 - max(len(c[0]) for c in commands)
-            rows: list[tuple[str, str]] = []
-            for subcommand, help_str in commands:
-                if len(help_str) > limit > 3:
-                    help_str = help_str[: limit - 3] + "..."
-                rows.append((subcommand, help_str))
+            rows = [
+                (name, (help_str[: limit - 3] + "...") if len(help_str) > limit > 3 else help_str)
+                for name, help_str in commands
+            ]
             with formatter.section("Commands"):
                 formatter.write_dl(rows)
 
@@ -87,21 +96,7 @@ def _emit(res: dict[str, Any], as_json: bool, markdown_renderer: Any = None) -> 
     if status == "empty":
         click.echo(f"(empty) {res.get('hint', 'No results.')}")
         return
-    if markdown_renderer is not None:
-        click.echo(markdown_renderer(res))
-    else:
-        click.echo(json.dumps(res, indent=2))
-
-
-def _meta_footer(res: dict[str, Any]) -> str:
-    bits = [f"freshness={res.get('freshness', 'clean')}"]
-    if res.get("estimated_tokens") is not None:
-        bits.append(f"~{res['estimated_tokens']}/{res.get('budget_tokens')} tok")
-    if res.get("truncated"):
-        bits.append(f"truncated (total={res.get('total_matches')})")
-    if res.get("next_cursor"):
-        bits.append(f"next_cursor={res['next_cursor']}")
-    return f"\n_[{', '.join(bits)}]_"
+    click.echo(markdown_renderer(res) if markdown_renderer is not None else json.dumps(res, indent=2))
 
 
 @click.group(
@@ -133,8 +128,9 @@ def _open_engine(ctx: click.Context) -> tuple[LoreEngine, RequestContext]:
     from .models import RequestContext
 
     ro = bool(ctx.obj["read_only"])
-    eng = LoreEngine(ctx.obj["repo"], db_path=ctx.obj["db"], read_only=ro)
-    return eng, RequestContext(actor="cli", read_only=ro)
+    return LoreEngine(ctx.obj["repo"], db_path=ctx.obj["db"], read_only=ro), RequestContext(
+        actor="cli", read_only=ro
+    )
 
 
 @main.command()
@@ -149,22 +145,8 @@ def sync(ctx: click.Context, full: bool, max_cochange_files: int, quiet: bool) -
     eng, rctx = _open_engine(ctx)
     with eng:
         res = eng.sync(rctx, incremental=not full, max_cochange_files=max_cochange_files)
-    if quiet:
-        return
-
-    def _fmt(r: dict[str, Any]) -> str:
-        d = r["data"]
-        st = d["stats"]
-        return (
-            f"Synced in {d['elapsed_ms']} ms (incremental={d['incremental']}): "
-            f"parsed={d['files_parsed']}, skipped={d['files_skipped']}, removed={d['files_removed']}, "
-            f"new_commits={d['commits_inserted']}, docs={d['docs_indexed']}, supersessions={d['supersessions_linked']}\n"
-            f"Totals: files={st['files']}, symbols={st['symbols']}, edges={st['code_edges']}, "
-            f"commits={st['commits']}, co_change={st['co_change']}, docs={st['docs']} "
-            f"({st['db_size_kb']} KB @ {st['db_path']})"
-        )
-
-    _emit(res, ctx.obj["as_json"], _fmt)
+    if not quiet:
+        _emit(res, ctx.obj["as_json"], fmt_sync)
 
 
 @main.command()
@@ -199,7 +181,7 @@ def cmd_map(ctx: click.Context, focus_paths: tuple[str, ...], query: str | None,
     eng, rctx = _open_engine(ctx)
     with eng:
         res = eng.repo_map(rctx, focus_paths=list(focus_paths) or None, query=query, max_tokens=max_tokens)
-    _emit(res, ctx.obj["as_json"], lambda r: r["data"]["markdown"] + _meta_footer(r))
+    _emit(res, ctx.obj["as_json"], lambda r: r["data"]["markdown"] + meta_footer(r))
 
 
 @main.command()
@@ -215,23 +197,7 @@ def locate(ctx: click.Context, query: str, scope: str, max_tokens: int, cursor: 
     eng, rctx = _open_engine(ctx)
     with eng:
         res = eng.locate(rctx, query=query, scope=scope, max_tokens=max_tokens, cursor=cursor)
-
-    def _fmt(r: dict[str, Any]) -> str:
-        lines = [f"# Locate: `{query}` ({scope})"]
-        for h in r["data"]["hits"]:
-            if h["kind"] == "code":
-                hot = f" [{h['hotspot']}]" if h.get("hotspot") else ""
-                dirty = " *DIRTY*" if h.get("dirty") else ""
-                lines.append(f"- `[code]` **{h['location']}** — `{h['signature']}`{hot}{dirty}")
-            elif h["kind"] == "doc":
-                st = h.get("doc_status", "ACTIVE")
-                sup = f" -> SUPERSEDED BY `{h['superseded_by']}`" if h.get("superseded_by") else ""
-                lines.append(f"- `[doc:{st}]` **{h['id']}** — {h['title']}{sup}")
-            else:
-                lines.append(f"- `[commit]` **{h['id']}** — {h['title']}")
-        return "\n".join(lines) + _meta_footer(r)
-
-    _emit(res, ctx.obj["as_json"], _fmt)
+    _emit(res, ctx.obj["as_json"], lambda r: fmt_locate(query, scope, r))
 
 
 @main.command()
@@ -247,23 +213,9 @@ def read(
     eng, rctx = _open_engine(ctx)
     with eng:
         res = eng.read_symbol(
-            rctx,
-            targets=list(targets),
-            mode=mode,
-            context_lines=context_lines,
-            max_tokens=max_tokens,
+            rctx, targets=list(targets), mode=mode, context_lines=context_lines, max_tokens=max_tokens
         )
-
-    def _fmt(r: dict[str, Any]) -> str:
-        blocks = []
-        for it in r["data"]["items"]:
-            if not it.get("found"):
-                blocks.append(f"## {it['target']} — NOT FOUND")
-                continue
-            blocks.append(f"## {it['path']} ({it['lines']}, {it['mode']})\n```\n{it['content']}\n```")
-        return "\n\n".join(blocks) + _meta_footer(r)
-
-    _emit(res, ctx.obj["as_json"], _fmt)
+    _emit(res, ctx.obj["as_json"], fmt_read)
 
 
 @main.command()
@@ -282,17 +234,7 @@ def trace(ctx: click.Context, target: str, direction: str, depth: int, max_token
     eng, rctx = _open_engine(ctx)
     with eng:
         res = eng.trace_graph(rctx, target=target, direction=direction, depth=depth, max_tokens=max_tokens)
-
-    def _fmt(r: dict[str, Any]) -> str:
-        lines = [f"# Trace Graph: `{target}` ({direction}, depth={depth})"]
-        for e in r["data"]["edges"]:
-            lines.append(
-                f"- hop {e['hop']} `[{e['direction']}|{e['kind']}|{e['confidence']}]` "
-                f"`{e['src']}` -> `{e['dst']}` ({e['src_file']})"
-            )
-        return "\n".join(lines) + _meta_footer(r)
-
-    _emit(res, ctx.obj["as_json"], _fmt)
+    _emit(res, ctx.obj["as_json"], lambda r: fmt_trace(target, direction, depth, r))
 
 
 @main.command()
@@ -305,43 +247,7 @@ def why(ctx: click.Context, target: str, max_commits: int, max_tokens: int) -> N
     eng, rctx = _open_engine(ctx)
     with eng:
         res = eng.explain_why(rctx, target=target, max_commits=max_commits, max_tokens=max_tokens)
-
-    def _fmt(r: dict[str, Any]) -> str:
-        d = r["data"]
-        lines = [f"# Why: `{d['target']}`"]
-        lineage = d.get("lineage") or []
-        if len(lineage) > 1:
-            lines.append(f"_Rename lineage: {' <- '.join(f'`{p}`' for p in lineage)}_")
-        if d["commits"]:
-            lines.append("\n## Key Commits & Lore")
-            for c in d["commits"]:
-                b = f" `[{','.join(c['badges'])}]`" if c["badges"] else ""
-                pr = f" (PR #{c['pr']})" if c.get("pr") else ""
-                lines.append(f"- `{c['sha']}` {c['date']} — **{c['subject']}**{pr} ({c['diff']}){b}")
-                for k, vals in c.get("lore_trailers", {}).items():
-                    for v in vals:
-                        lines.append(f"  - **{k}:** {v}")
-                if c.get("note"):
-                    lines.append(f"  - _{c['note']}_")
-        if d.get("symbol_changes"):
-            lines.append("\n## Recent Symbol Additions / Deletions")
-            for sc in d["symbol_changes"]:
-                lines.append(f"- `{sc['sha']}` {sc['date']} `[{sc['op']}]` `{sc['symbol']}` ({sc['path']})")
-        if d["docs"]:
-            lines.append("\n## Linked Plans & ADRs")
-            for doc in d["docs"]:
-                sup = f" -> SUPERSEDED BY `{doc['superseded_by']}`" if doc.get("superseded_by") else ""
-                lines.append(f"- `[{doc['status']}]` **{doc['path']}** — {doc['title']}{sup}")
-        if d["co_changes"]:
-            lines.append("\n## Top Co-Changed Companion Files")
-            for cc in d["co_changes"]:
-                del_tag = " `[deleted]`" if cc.get("deleted") else ""
-                lines.append(
-                    f"- `{cc['path']}` ({cc['co_count']}x together, decayed={cc['decayed_score']}, last={cc['last_co_change']}){del_tag}"
-                )
-        return "\n".join(lines) + _meta_footer(r)
-
-    _emit(res, ctx.obj["as_json"], _fmt)
+    _emit(res, ctx.obj["as_json"], fmt_why)
 
 
 @main.command()
@@ -354,30 +260,7 @@ def impact(ctx: click.Context, target: str, depth: int, max_tokens: int) -> None
     eng, rctx = _open_engine(ctx)
     with eng:
         res = eng.co_change_impact(rctx, target=target, depth=depth, max_tokens=max_tokens)
-
-    def _fmt(r: dict[str, Any]) -> str:
-        d = r["data"]
-        lines = [f"# Blast Radius & Co-Change Impact: `{', '.join(d['targets'])}`"]
-        if d["temporal_companions"]:
-            lines.append("\n## Temporal Co-Change Companions (Implicit & Cross-Layer)")
-            for cc in d["temporal_companions"]:
-                tag = " *(implicit — no static import!)*" if cc.get("implicit_only") else ""
-                lines.append(
-                    f"- `{cc['path']}` ({cc['co_count']}x, decayed={cc['decayed_score']}, last={cc['last_co_change']}){tag}"
-                )
-        if d["static_dependents"]:
-            lines.append("\n## Static AST Dependents")
-            for sd in d["static_dependents"]:
-                lines.append(
-                    f"- hop {sd['hop']} `[{sd['kind']}|{sd['confidence']}]` `{sd['path']}` (via `{sd['via']}`)"
-                )
-        if d["linked_docs"]:
-            lines.append("\n## Linked Specs & ADRs")
-            for doc in d["linked_docs"]:
-                lines.append(f"- `[{doc['status']}]` `{doc['path']}` — {doc['title']}")
-        return "\n".join(lines) + _meta_footer(r)
-
-    _emit(res, ctx.obj["as_json"], _fmt)
+    _emit(res, ctx.obj["as_json"], fmt_impact)
 
 
 @main.command()
@@ -406,28 +289,7 @@ def history(
             since=since,
             max_tokens=max_tokens,
         )
-
-    def _fmt(r: dict[str, Any]) -> str:
-        lines = [f"# History Search: `{query}`"]
-        for m in r["data"]["matches"]:
-            if m["kind"] == "commit":
-                flags = []
-                if m.get("is_revert"):
-                    flags.append("REVERT")
-                if m.get("is_fix"):
-                    flags.append("FIX")
-                badge = f" `[{','.join(flags)}]`" if flags else ""
-                lines.append(f"- `[commit]` `{m['sha']}` {m['date']} — **{m['subject']}**{badge}")
-                if m.get("snippet"):
-                    lines.append(f"  - {m['snippet']}")
-            else:
-                sup = f" -> SUPERSEDED BY `{m['superseded_by']}`" if m.get("superseded_by") else ""
-                lines.append(f"- `[doc:{m['status']}]` **{m['path']}** — {m['title']}{sup}")
-                if m.get("snippet"):
-                    lines.append(f"  - {m['snippet']}")
-        return "\n".join(lines) + _meta_footer(r)
-
-    _emit(res, ctx.obj["as_json"], _fmt)
+    _emit(res, ctx.obj["as_json"], lambda r: fmt_history(query, r))
 
 
 @main.command()
@@ -444,23 +306,7 @@ def stale(ctx: click.Context, min_churn: int, max_tokens: int) -> None:
     eng, rctx = _open_engine(ctx)
     with eng:
         res = eng.audit_stale_docs(rctx, min_churn=min_churn, max_tokens=max_tokens)
-
-    def _fmt(r: dict[str, Any]) -> str:
-        lines = [f"# Stale Docs & Plan Drift Audit (min_churn={min_churn})"]
-        for d in r["data"]["stale_docs"]:
-            lines.append(
-                f"- `[{d['severity']}]` **{d['path']}** (doc updated {d['doc_last_commit']}) — {d['title']}"
-            )
-            if d["missing_refs"]:
-                lines.append(f"  - Missing/deleted refs: {', '.join(f'`{m}`' for m in d['missing_refs'])}")
-            if d["churned_refs"]:
-                churn_s = ", ".join(
-                    f"`{c['path']}` (+{c['commits_since_doc']} commits)" for c in d["churned_refs"]
-                )
-                lines.append(f"  - Churned since doc: {churn_s}")
-        return "\n".join(lines) + _meta_footer(r)
-
-    _emit(res, ctx.obj["as_json"], _fmt)
+    _emit(res, ctx.obj["as_json"], lambda r: fmt_stale(min_churn, r))
 
 
 @main.command("draft-lore")
@@ -476,38 +322,8 @@ def draft_lore(ctx: click.Context, working_tree: bool, commit_sha: str | None, m
     """Draft Lore commit trailers + pre-commit invariant/co-change checklist from a diff."""
     eng, rctx = _open_engine(ctx)
     with eng:
-        res = eng.draft_lore(
-            rctx,
-            staged=not working_tree,
-            commit_sha=commit_sha,
-            max_tokens=max_tokens,
-        )
-
-    def _fmt(r: dict[str, Any]) -> str:
-        d = r["data"]
-        lines = [f"# Lore Draft ({d['source']}, {len(d['changed_files'])} files)"]
-        if d["symbols_added"]:
-            lines.append(f"- **Added symbols:** {', '.join(f'`{s}`' for s in d['symbols_added'])}")
-        if d["symbols_deleted"]:
-            lines.append(f"- **Deleted symbols:** {', '.join(f'`{s}`' for s in d['symbols_deleted'])}")
-        if d["symbols_modified"]:
-            lines.append(f"- **Modified symbols:** {', '.join(f'`{s}`' for s in d['symbols_modified'])}")
-        if d["linked_active_plans"]:
-            lines.append("\n## Linked Active Plans")
-            lines.extend(f"- {p}" for p in d["linked_active_plans"])
-        if d["prior_directives_to_respect"]:
-            lines.append("\n## Prior Lore Directives to Respect")
-            lines.extend(f"- {dr}" for dr in d["prior_directives_to_respect"])
-        if d["untouched_co_change_companions"]:
-            lines.append("\n## Untouched Co-Change Companions (Verify If Needed)")
-            for cc in d["untouched_co_change_companions"]:
-                lines.append(
-                    f"- `{cc['path']}` (coupled {cc['co_count']}x with `{cc['coupled_with']}`, score={cc['decayed_score']})"
-                )
-        lines.append(f"\n## Suggested Lore Trailer Template\n```text\n{d['lore_template']}\n```")
-        return "\n".join(lines) + _meta_footer(r)
-
-    _emit(res, ctx.obj["as_json"], _fmt)
+        res = eng.draft_lore(rctx, staged=not working_tree, commit_sha=commit_sha, max_tokens=max_tokens)
+    _emit(res, ctx.obj["as_json"], fmt_draft_lore)
 
 
 @main.command()
@@ -525,27 +341,7 @@ def timeline(
         res = eng.build_timeline(
             rctx, target=target, since=since, max_commits=max_commits, max_tokens=max_tokens
         )
-
-    def _fmt(r: dict[str, Any]) -> str:
-        d = r["data"]
-        lines = [f"# Development Timeline (`{d['target']}`, {d['date_range']})"]
-        for ev in d["events"]:
-            b = f" `[{','.join(ev['badges'])}]`" if ev["badges"] else ""
-            pr = f" (PR #{ev['pr']})" if ev.get("pr") else ""
-            lines.append(
-                f"- `{ev['sha']}` {ev['date']} — **{ev['subject']}**{pr} ({ev['files_changed']}f){b}"
-            )
-            if ev.get("lore_trailers"):
-                for k, vals in ev["lore_trailers"].items():
-                    for v in vals:
-                        lines.append(f"  - **{k}:** {v}")
-            if ev.get("renames"):
-                lines.append(f"  - Renames: {', '.join(ev['renames'])}")
-            if ev.get("symbol_changes"):
-                lines.append(f"  - Symbols: {', '.join(ev['symbol_changes'])}")
-        return "\n".join(lines) + _meta_footer(r)
-
-    _emit(res, ctx.obj["as_json"], _fmt)
+    _emit(res, ctx.obj["as_json"], fmt_timeline)
 
 
 @main.command("import-prs")
@@ -556,12 +352,14 @@ def import_prs(ctx: click.Context, json_file: str) -> None:
     eng, rctx = _open_engine(ctx)
     with eng:
         res = eng.import_prs(rctx, json_path=json_file)
-
-    def _fmt(r: dict[str, Any]) -> str:
-        d = r["data"]
-        return f"Imported {d['imported']} PR record(s) with {d['file_links']} file link(s) from {d['source']}"
-
-    _emit(res, ctx.obj["as_json"], _fmt)
+    _emit(
+        res,
+        ctx.obj["as_json"],
+        lambda r: (
+            f"Imported {r['data']['imported']} PR record(s) with "
+            f"{r['data']['file_links']} file link(s) from {r['data']['source']}"
+        ),
+    )
 
 
 @main.command()
@@ -595,15 +393,43 @@ def decide(
             supersedes_path=supersedes_path,
             write_adr_file=write_file,
         )
+    _emit(
+        res,
+        ctx.obj["as_json"],
+        lambda r: (
+            f"Recorded decision: {r['data']['decision_path']} (wrote_file={r['data']['wrote_file']})\n\n"
+            f"Paste into your git commit message:\n```\n{r['data']['lore_trailers']}\n```"
+        ),
+    )
 
-    def _fmt(r: dict[str, Any]) -> str:
-        d = r["data"]
-        return (
-            f"Recorded decision: {d['decision_path']} (wrote_file={d['wrote_file']})\n\n"
-            f"Paste into your git commit message:\n```\n{d['lore_trailers']}\n```"
-        )
 
-    _emit(res, ctx.obj["as_json"], _fmt)
+def _strip_existing_hook_block(content: str, start_marker: str, end_marker: str) -> str:
+    new_lines: list[str] = []
+    skipping = False
+    for ln in content.splitlines(keepends=True):
+        if ln.strip() == start_marker:
+            skipping = True
+            continue
+        if skipping:
+            if ln.strip() == end_marker or "sync --quiet" in ln:
+                skipping = False
+            continue
+        new_lines.append(ln)
+    return "".join(new_lines).rstrip()
+
+
+def _upsert_hook_file(hook_path: Path, start_marker: str, end_marker: str, block: str) -> None:
+    if not hook_path.exists():
+        hook_path.write_text("#!/bin/sh\n\n" + block, encoding="utf-8")
+    else:
+        content = hook_path.read_text(encoding="utf-8", errors="ignore")
+        if start_marker in content:
+            base = _strip_existing_hook_block(content, start_marker, end_marker)
+            prefix = base + "\n\n" if base else "#!/bin/sh\n\n"
+            hook_path.write_text(prefix + block, encoding="utf-8")
+        else:
+            hook_path.write_text(content.rstrip() + "\n\n" + block, encoding="utf-8")
+    hook_path.chmod(hook_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
 @main.command("install-hooks")
@@ -625,42 +451,15 @@ def install_hooks(ctx: click.Context, async_mode: bool) -> None:
     lxp_bin = Path(sys.argv[0]).resolve()
     start_marker = "# lorexplore-incremental-sync"
     end_marker = "# end-lorexplore-incremental-sync"
-    if async_mode:
-        cmd = f'nohup "{lxp_bin}" --repo "{repo}" sync --quiet </dev/null >/dev/null 2>&1 &'
-    else:
-        cmd = f'"{lxp_bin}" --repo "{repo}" sync --quiet >/dev/null 2>&1 || true'
+    cmd = (
+        f'nohup "{lxp_bin}" --repo "{repo}" sync --quiet </dev/null >/dev/null 2>&1 &'
+        if async_mode
+        else f'"{lxp_bin}" --repo "{repo}" sync --quiet >/dev/null 2>&1 || true'
+    )
     block = f"{start_marker}\n{cmd}\n{end_marker}\n"
-
-    updated: list[str] = []
-    for hook_name in ("post-commit", "post-merge", "post-checkout"):
-        hook_path = hooks_dir / hook_name
-        if hook_path.exists():
-            content = hook_path.read_text(encoding="utf-8", errors="ignore")
-            if start_marker in content:
-                lines = content.splitlines(keepends=True)
-                new_lines: list[str] = []
-                skipping = False
-                for ln in lines:
-                    if ln.strip() == start_marker:
-                        skipping = True
-                        continue
-                    if skipping:
-                        if ln.strip() == end_marker:
-                            skipping = False
-                            continue
-                        # Legacy single-line hook without end_marker
-                        if "sync --quiet" in ln:
-                            skipping = False
-                            continue
-                    new_lines.append(ln)
-                base = "".join(new_lines).rstrip()
-                hook_path.write_text((base + "\n\n" if base else "#!/bin/sh\n\n") + block, encoding="utf-8")
-            else:
-                hook_path.write_text(content.rstrip() + "\n\n" + block, encoding="utf-8")
-        else:
-            hook_path.write_text("#!/bin/sh\n\n" + block, encoding="utf-8")
-        hook_path.chmod(hook_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        updated.append(hook_name)
+    updated = ["post-commit", "post-merge", "post-checkout"]
+    for hook_name in updated:
+        _upsert_hook_file(hooks_dir / hook_name, start_marker, end_marker, block)
 
     mode_label = "async (nohup)" if async_mode else "sync (|| true)"
     click.echo(f"Installed lorexplore incremental hooks [{mode_label}]: {', '.join(updated)}")

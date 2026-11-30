@@ -168,6 +168,32 @@ def _sha_exists(candidate_sha: str, known_shas: set[str]) -> bool:
     return any(full.startswith(low) for full in known_shas)
 
 
+def _score_expected_recall(
+    expected_paths: Sequence[str],
+    expected_shas: Sequence[str],
+    grounded_paths: list[str],
+    grounded_shas: list[str],
+    total_grounded: int,
+) -> tuple[float, list[str]]:
+    missing: list[str] = []
+    matched = 0
+    for ep in expected_paths:
+        if ep in grounded_paths:
+            matched += 1
+        else:
+            missing.append(ep)
+    for es in expected_shas:
+        es_low = es.lower()
+        if any(gs.startswith(es_low) or es_low.startswith(gs) for gs in grounded_shas):
+            matched += 1
+        else:
+            missing.append(es)
+    expected_total = len(expected_paths) + len(expected_shas)
+    if expected_total > 0:
+        return matched / expected_total, missing
+    return (1.0 if total_grounded > 0 else 0.0), missing
+
+
 def verify_grounded_citations(
     response_text: str,
     *,
@@ -182,37 +208,19 @@ def verify_grounded_citations(
 
     grounded_paths = [p for p in cited_paths if p in known_paths]
     hallucinated_paths = [p for p in cited_paths if p not in known_paths]
-
     grounded_shas = [s for s in cited_shas if _sha_exists(s, known_shas)]
     hallucinated_shas = [s for s in cited_shas if not _sha_exists(s, known_shas)]
 
     total_cited = len(cited_paths) + len(cited_shas)
     total_grounded = len(grounded_paths) + len(grounded_shas)
-
-    # Precision = fraction of cited paths/SHAs that actually exist in the repository
     if total_cited > 0:
         precision = total_grounded / total_cited
     else:
         precision = 1.0 if (not expected_paths and not expected_shas) else 0.0
 
-    # Recall = fraction of expected ground-truth paths/SHAs cited accurately
-    missing: list[str] = []
-    expected_total = len(expected_paths) + len(expected_shas)
-    matched_expected = 0
-    for ep in expected_paths:
-        if ep in grounded_paths:
-            matched_expected += 1
-        else:
-            missing.append(ep)
-    for es in expected_shas:
-        es_low = es.lower()
-        if any(gs.startswith(es_low) or es_low.startswith(gs) for gs in grounded_shas):
-            matched_expected += 1
-        else:
-            missing.append(es)
-
-    recall = matched_expected / expected_total if expected_total > 0 else (1.0 if total_grounded > 0 else 0.0)
-
+    recall, missing = _score_expected_recall(
+        expected_paths, expected_shas, grounded_paths, grounded_shas, total_grounded
+    )
     f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
     hall_sha_rate = (len(hallucinated_shas) / len(cited_shas)) if cited_shas else 0.0
     hall_path_rate = (len(hallucinated_paths) / len(cited_paths)) if cited_paths else 0.0

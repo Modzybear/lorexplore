@@ -139,64 +139,46 @@ def classify_commits(messages: list[str]) -> BumpLevel:
     return highest
 
 
-def compute_next_version(
-    latest: Version | None,
-    bump: BumpLevel,
-    promote: PromoteMode = "auto",
-    *,
-    head_already_tagged: bool = False,
+def _compute_auto_version(
+    latest: Version | None, bump: BumpLevel, *, head_already_tagged: bool
 ) -> ReleasePlan:
-    """Pure state-machine computing the next release version."""
     latest_tag = latest.tag if latest else None
+    if head_already_tagged:
+        return ReleasePlan(False, "head_already_tagged", latest_tag=latest_tag)
+    if latest is None:
+        return ReleasePlan(True, "initial_alpha", next_version=Version(0, 1, 0, "a", 1))
+    if bump == "none":
+        return ReleasePlan(False, "no_releasing_commits", latest_tag=latest_tag)
+    if latest.is_prerelease:
+        nxt = Version(latest.major, latest.minor, latest.patch, latest.pre_stage, (latest.pre_num or 0) + 1)
+        return ReleasePlan(True, f"auto_prerelease_{bump}", latest_tag=latest_tag, next_version=nxt)
+    if bump == "major":
+        nxt = Version(0, latest.minor + 1, 0) if latest.major == 0 else Version(latest.major + 1, 0, 0)
+    elif bump == "minor":
+        nxt = Version(latest.major, latest.minor + 1, 0)
+    else:
+        nxt = Version(latest.major, latest.minor, latest.patch + 1)
+    return ReleasePlan(True, f"auto_stable_{bump}", latest_tag=latest_tag, next_version=nxt)
 
-    if promote == "auto":
-        if head_already_tagged:
-            return ReleasePlan(False, "head_already_tagged", latest_tag=latest_tag)
-        if latest is None:
-            return ReleasePlan(True, "initial_alpha", next_version=Version(0, 1, 0, "a", 1))
-        if bump == "none":
-            return ReleasePlan(False, "no_releasing_commits", latest_tag=latest_tag)
-        if latest.is_prerelease:
-            nxt = Version(
-                latest.major,
-                latest.minor,
-                latest.patch,
-                latest.pre_stage,
-                (latest.pre_num or 0) + 1,
-            )
-            return ReleasePlan(True, f"auto_prerelease_{bump}", latest_tag=latest_tag, next_version=nxt)
-        # Stable release: follow SemVer (0.x breaking changes bump minor until 1.0.0 is promoted).
-        if bump == "major":
-            nxt = Version(0, latest.minor + 1, 0) if latest.major == 0 else Version(latest.major + 1, 0, 0)
-        elif bump == "minor":
-            nxt = Version(latest.major, latest.minor + 1, 0)
-        else:
-            nxt = Version(latest.major, latest.minor, latest.patch + 1)
-        return ReleasePlan(True, f"auto_stable_{bump}", latest_tag=latest_tag, next_version=nxt)
 
-    # Explicit promotion / version bump via workflow_dispatch
-    if promote in {"alpha", "beta", "rc"}:
-        target_stage: PreStage = "a" if promote == "alpha" else ("b" if promote == "beta" else "rc")
-        if latest is None:
-            nxt = Version(0, 1, 0, target_stage, 1)
-        elif latest.is_prerelease:
-            if latest.pre_stage == target_stage:
-                nxt = Version(
-                    latest.major,
-                    latest.minor,
-                    latest.patch,
-                    target_stage,
-                    (latest.pre_num or 0) + 1,
-                )
-            elif _STAGE_RANK[target_stage] > _STAGE_RANK[latest.pre_stage]:
-                nxt = Version(latest.major, latest.minor, latest.patch, target_stage, 1)
-            else:
-                # Stepping back to an earlier channel targets the next minor cycle.
-                nxt = Version(latest.major, latest.minor + 1, 0, target_stage, 1)
-        else:
-            nxt = Version(latest.major, latest.minor + 1, 0, target_stage, 1)
-        return ReleasePlan(True, f"promote_{promote}", latest_tag=latest_tag, next_version=nxt)
+def _compute_prerelease_promotion(latest: Version | None, promote: PromoteMode) -> ReleasePlan:
+    latest_tag = latest.tag if latest else None
+    target_stage: PreStage = "a" if promote == "alpha" else ("b" if promote == "beta" else "rc")
+    if latest is None:
+        nxt = Version(0, 1, 0, target_stage, 1)
+    elif not latest.is_prerelease:
+        nxt = Version(latest.major, latest.minor + 1, 0, target_stage, 1)
+    elif latest.pre_stage == target_stage:
+        nxt = Version(latest.major, latest.minor, latest.patch, target_stage, (latest.pre_num or 0) + 1)
+    elif _STAGE_RANK[target_stage] > _STAGE_RANK[latest.pre_stage]:
+        nxt = Version(latest.major, latest.minor, latest.patch, target_stage, 1)
+    else:
+        nxt = Version(latest.major, latest.minor + 1, 0, target_stage, 1)
+    return ReleasePlan(True, f"promote_{promote}", latest_tag=latest_tag, next_version=nxt)
 
+
+def _compute_stable_promotion(latest: Version | None, bump: BumpLevel, promote: PromoteMode) -> ReleasePlan:
+    latest_tag = latest.tag if latest else None
     if promote == "stable":
         if latest is None:
             nxt = Version(0, 1, 0)
@@ -215,9 +197,24 @@ def compute_next_version(
         nxt = Version(base.major, base.minor, base.patch + 1)
     elif promote == "minor":
         nxt = Version(base.major, base.minor + 1, 0)
-    else:  # major
+    else:
         nxt = Version(base.major + 1, 0, 0)
     return ReleasePlan(True, f"promote_{promote}", latest_tag=latest_tag, next_version=nxt)
+
+
+def compute_next_version(
+    latest: Version | None,
+    bump: BumpLevel,
+    promote: PromoteMode = "auto",
+    *,
+    head_already_tagged: bool = False,
+) -> ReleasePlan:
+    """Pure state-machine computing the next release version."""
+    if promote == "auto":
+        return _compute_auto_version(latest, bump, head_already_tagged=head_already_tagged)
+    if promote in {"alpha", "beta", "rc"}:
+        return _compute_prerelease_promotion(latest, promote)
+    return _compute_stable_promotion(latest, bump, promote)
 
 
 def _clean_git_env() -> dict[str, str]:

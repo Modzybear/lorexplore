@@ -8,6 +8,7 @@ In `--read-only` mode, `record_decision` is omitted (9 read-only tools vs 10).
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,6 +21,7 @@ from .engine import LoreEngine
 from .models import RequestContext
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+_Runner = Callable[..., dict[str, Any]]
 
 
 def build_transport_security(host: str = "127.0.0.1", port: int = 8770) -> TransportSecuritySettings:
@@ -56,6 +58,131 @@ def build_transport_security(host: str = "127.0.0.1", port: int = 8770) -> Trans
     )
 
 
+def _register_read_tools(mcp: MCPServer, run: _Runner) -> None:
+    @mcp.tool()
+    def repo_map(
+        focus_paths: list[str] | None = None,
+        query: str | None = None,
+        max_tokens: int = 1024,
+    ) -> dict[str, Any]:
+        """Personalized PageRank skeleton map of top files & signatures for turn-1 orientation."""
+        return run("repo_map", focus_paths=focus_paths, query=query, max_tokens=max_tokens)
+
+    @mcp.tool()
+    def locate(
+        query: str,
+        scope: str = "all",
+        max_tokens: int = 800,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """RRF search across code symbols, git commits, and ADRs/Plans. scope: all|code|history|docs."""
+        return run("locate", query=query, scope=scope, max_tokens=max_tokens, cursor=cursor)
+
+    @mcp.tool()
+    def read_symbol(
+        targets: list[str],
+        mode: str = "skeleton",
+        context_lines: int = 0,
+        max_tokens: int = 2000,
+    ) -> dict[str, Any]:
+        """Batch-read AST skeletons or exact bodies for symbol IDs, fqnames, paths, or path:start-end."""
+        return run(
+            "read_symbol", targets=targets, mode=mode, context_lines=context_lines, max_tokens=max_tokens
+        )
+
+    @mcp.tool()
+    def trace_graph(
+        target: str,
+        direction: str = "both",
+        depth: int = 2,
+        max_tokens: int = 1200,
+    ) -> dict[str, Any]:
+        """N-hop static AST/import/test graph traversal labeled EXTRACTED vs HEURISTIC."""
+        return run("trace_graph", target=target, direction=direction, depth=depth, max_tokens=max_tokens)
+
+    @mcp.tool()
+    def explain_why(
+        target: str,
+        line_range: str | None = None,
+        max_commits: int = 8,
+        max_tokens: int = 1500,
+    ) -> dict[str, Any]:
+        """Git archaeology narrative card: Lore commits, fixes/reverts, linked ADRs/Plans, and co-changes."""
+        return run(
+            "explain_why",
+            target=target,
+            line_range=line_range,
+            max_commits=max_commits,
+            max_tokens=max_tokens,
+        )
+
+    @mcp.tool()
+    def co_change_impact(
+        target: str = "working_tree",
+        depth: int = 2,
+        max_tokens: int = 1500,
+    ) -> dict[str, Any]:
+        """Unified pre-edit blast radius: static AST callers + temporal co-change coupling + linked docs."""
+        return run("co_change_impact", target=target, depth=depth, max_tokens=max_tokens)
+
+    @mcp.tool()
+    def search_history(
+        query: str,
+        path_glob: str | None = None,
+        only_fixes_or_reverts: bool = False,
+        since: str | None = None,
+        max_tokens: int = 1200,
+    ) -> dict[str, Any]:
+        """FTS5 search across non-squashed commits, Lore trailers, and Plans/ADRs."""
+        return run(
+            "search_history",
+            query=query,
+            path_glob=path_glob,
+            only_fixes_or_reverts=only_fixes_or_reverts,
+            since=since,
+            max_tokens=max_tokens,
+        )
+
+    @mcp.tool()
+    def audit_stale_docs(min_churn: int = 3, max_tokens: int = 1500) -> dict[str, Any]:
+        """Flag ACTIVE Plans/ADRs whose referenced files were deleted or heavily churned."""
+        return run("audit_stale_docs", min_churn=min_churn, max_tokens=max_tokens)
+
+    @mcp.tool()
+    def build_timeline(
+        target: str | None = None,
+        since: str | None = None,
+        max_commits: int = 25,
+        max_tokens: int = 1800,
+    ) -> dict[str, Any]:
+        """Chronological SHA-anchored narrative feed for onboarding or milestone synthesis."""
+        return run(
+            "build_timeline", target=target, since=since, max_commits=max_commits, max_tokens=max_tokens
+        )
+
+
+def _register_write_tools(mcp: MCPServer, run: _Runner) -> None:
+    @mcp.tool()
+    def record_decision(
+        title: str,
+        rationale: str,
+        affected_targets: list[str],
+        rejected_alternatives: list[str] | None = None,
+        supersedes_path: str | None = None,
+        write_adr_file: bool = False,
+    ) -> dict[str, Any]:
+        """Record a bi-temporal architectural decision in SQLite and emit Lore git trailers."""
+        return run(
+            "record_decision",
+            title=title,
+            rationale=rationale,
+            affected_targets=affected_targets,
+            rejected_alternatives=rejected_alternatives,
+            supersedes_path=supersedes_path,
+            write_adr_file=write_adr_file,
+        )
+
+
 def create_mcp_server(
     repo_root: str | Path,
     *,
@@ -77,164 +204,13 @@ def create_mcp_server(
     )
 
     def _run(fn_name: str, **kwargs: Any) -> dict[str, Any]:
-        # Always open, materialize result, and close SQLite connection synchronously
-        # so no read transaction is ever held open across async MCP yields.
         ctx = RequestContext(repo_id=repo_id, actor="mcp", read_only=read_only)
         with LoreEngine(repo_root, db_path=db_path, read_only=read_only) as eng:
             return cast(dict[str, Any], getattr(eng, fn_name)(ctx, **kwargs))
 
-    @mcp.tool()
-    def repo_map(
-        focus_paths: list[str] | None = None,
-        query: str | None = None,
-        max_tokens: int = 1024,
-    ) -> dict[str, Any]:
-        """Personalized PageRank skeleton map of top files & signatures for turn-1 orientation.
-        Example: repo_map(focus_paths=["src/auth"], max_tokens=1024)
-        """
-        return _run("repo_map", focus_paths=focus_paths, query=query, max_tokens=max_tokens)
-
-    @mcp.tool()
-    def locate(
-        query: str,
-        scope: str = "all",
-        max_tokens: int = 800,
-        cursor: str | None = None,
-    ) -> dict[str, Any]:
-        """RRF search across code symbols, git commits, and ADRs/Plans. scope: all|code|history|docs.
-        Example: locate(query="token_bucket", scope="all", max_tokens=800)
-        """
-        return _run("locate", query=query, scope=scope, max_tokens=max_tokens, cursor=cursor)
-
-    @mcp.tool()
-    def read_symbol(
-        targets: list[str],
-        mode: str = "skeleton",
-        context_lines: int = 0,
-        max_tokens: int = 2000,
-    ) -> dict[str, Any]:
-        """Batch-read AST skeletons or exact bodies for symbol IDs, fqnames, paths, or path:start-end.
-        Example: read_symbol(targets=["src/auth/policy.py"], mode="skeleton")
-        """
-        return _run(
-            "read_symbol",
-            targets=targets,
-            mode=mode,
-            context_lines=context_lines,
-            max_tokens=max_tokens,
-        )
-
-    @mcp.tool()
-    def trace_graph(
-        target: str,
-        direction: str = "both",
-        depth: int = 2,
-        max_tokens: int = 1200,
-    ) -> dict[str, Any]:
-        """N-hop static AST/import/test graph traversal labeled EXTRACTED vs HEURISTIC.
-        direction: callers|callees|both|tests. Example: trace_graph(target="src/auth/policy.py", direction="callers")
-        """
-        return _run("trace_graph", target=target, direction=direction, depth=depth, max_tokens=max_tokens)
-
-    @mcp.tool()
-    def explain_why(
-        target: str,
-        line_range: str | None = None,
-        max_commits: int = 8,
-        max_tokens: int = 1500,
-    ) -> dict[str, Any]:
-        """Git archaeology narrative card: Lore commits, fixes/reverts, linked ADRs/Plans (with supersession warnings), and top co-changed files.
-        Example: explain_why(target="src/auth/policy.py")
-        """
-        return _run(
-            "explain_why",
-            target=target,
-            line_range=line_range,
-            max_commits=max_commits,
-            max_tokens=max_tokens,
-        )
-
-    @mcp.tool()
-    def co_change_impact(
-        target: str = "working_tree",
-        depth: int = 2,
-        max_tokens: int = 1500,
-    ) -> dict[str, Any]:
-        """Unified pre-edit blast radius: static AST callers + time-decayed git co-change coupling + linked Plans/ADRs.
-        Example: co_change_impact(target="working_tree") or co_change_impact(target="src/api/server.py")
-        """
-        return _run("co_change_impact", target=target, depth=depth, max_tokens=max_tokens)
-
-    @mcp.tool()
-    def search_history(
-        query: str,
-        path_glob: str | None = None,
-        only_fixes_or_reverts: bool = False,
-        since: str | None = None,
-        max_tokens: int = 1200,
-    ) -> dict[str, Any]:
-        """FTS5 search across non-squashed commits, Lore trailers, and Plans/ADRs.
-        Example: search_history(query="TOKEN_TTL", only_fixes_or_reverts=True)
-        """
-        return _run(
-            "search_history",
-            query=query,
-            path_glob=path_glob,
-            only_fixes_or_reverts=only_fixes_or_reverts,
-            since=since,
-            max_tokens=max_tokens,
-        )
-
-    @mcp.tool()
-    def audit_stale_docs(
-        min_churn: int = 3,
-        max_tokens: int = 1500,
-    ) -> dict[str, Any]:
-        """Flag ACTIVE Plans/ADRs whose referenced files were deleted or heavily churned since the doc was last updated.
-        Example: audit_stale_docs(min_churn=3, max_tokens=1500)
-        """
-        return _run("audit_stale_docs", min_churn=min_churn, max_tokens=max_tokens)
-
-    @mcp.tool()
-    def build_timeline(
-        target: str | None = None,
-        since: str | None = None,
-        max_commits: int = 25,
-        max_tokens: int = 1800,
-    ) -> dict[str, Any]:
-        """Chronological SHA-anchored narrative feed (commits, PRs, Lore trailers, renames, symbol changes) for onboarding or milestone synthesis.
-        Example: build_timeline(target="src/auth", since="30d")
-        """
-        return _run(
-            "build_timeline",
-            target=target,
-            since=since,
-            max_commits=max_commits,
-            max_tokens=max_tokens,
-        )
-
+    _register_read_tools(mcp, _run)
     if not read_only:
-
-        @mcp.tool()
-        def record_decision(
-            title: str,
-            rationale: str,
-            affected_targets: list[str],
-            rejected_alternatives: list[str] | None = None,
-            supersedes_path: str | None = None,
-            write_adr_file: bool = False,
-        ) -> dict[str, Any]:
-            """Record a bi-temporal architectural decision in SQLite (and optionally .lore/decisions/) and emit Lore git trailers."""
-            return _run(
-                "record_decision",
-                title=title,
-                rationale=rationale,
-                affected_targets=affected_targets,
-                rejected_alternatives=rejected_alternatives,
-                supersedes_path=supersedes_path,
-                write_adr_file=write_adr_file,
-            )
-
+        _register_write_tools(mcp, _run)
     return mcp
 
 
