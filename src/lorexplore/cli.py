@@ -102,6 +102,10 @@ def _emit(res: dict[str, Any], as_json: bool, markdown_renderer: Any = None) -> 
 @click.group(
     cls=LazyGroup,
     lazy_subcommands={
+        "init-skill": (
+            "lorexplore.skill_init:init_skill_command",
+            "Install the portable lorexplore agent skill (SKILL.md) for coding agents.",
+        ),
         "serve": (
             "lorexplore.mcp_server:serve_command",
             "Start the progressive-disclosure MCP server (official mcp SDK).",

@@ -1,0 +1,153 @@
+"""Install the portable lorexplore agent skill (`SKILL.md`) for coding agents."""
+
+from __future__ import annotations
+
+import json
+import sys
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+import click
+
+SKILL_TARGETS: tuple[str, ...] = ("agents", "antigravity", "claude", "cursor")
+
+_WORKSPACE_REL_PATHS: dict[str, Path] = {
+    "agents": Path(".agents/skills/lorexplore/SKILL.md"),
+    "antigravity": Path(".agents/skills/lorexplore/SKILL.md"),
+    "claude": Path(".claude/skills/lorexplore/SKILL.md"),
+    "cursor": Path(".cursor/skills/lorexplore/SKILL.md"),
+}
+
+_GLOBAL_REL_PATHS: dict[str, Path] = {
+    "agents": Path(".agents/skills/lorexplore/SKILL.md"),
+    "antigravity": Path(".gemini/config/skills/lorexplore/SKILL.md"),
+    "claude": Path(".claude/skills/lorexplore/SKILL.md"),
+    "cursor": Path(".cursor/skills/lorexplore/SKILL.md"),
+}
+
+
+def load_skill_template() -> str:
+    """Load the canonical packaged `SKILL.md` template."""
+    return resources.files("lorexplore").joinpath("templates/SKILL.md").read_text(encoding="utf-8")
+
+
+def resolve_skill_path(
+    repo_root: Path,
+    *,
+    target: str = "agents",
+    global_scope: bool = False,
+    output: Path | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Resolve the destination `SKILL.md` path for a target agent or custom output path."""
+    if output is not None:
+        resolved = output.expanduser()
+        return resolved if resolved.name == "SKILL.md" else resolved / "SKILL.md"
+    if target not in _WORKSPACE_REL_PATHS:
+        supported = ", ".join(SKILL_TARGETS)
+        raise ValueError(f"Unsupported skill target {target!r}. Expected one of: {supported}")
+    if global_scope:
+        base_home = (home if home is not None else Path.home()).expanduser()
+        return base_home / _GLOBAL_REL_PATHS[target]
+    return repo_root / _WORKSPACE_REL_PATHS[target]
+
+
+def install_skill(dest: Path, *, force: bool = False) -> dict[str, Any]:
+    """Write the packaged `SKILL.md` to `dest` with overwrite protection."""
+    content = load_skill_template()
+    existed = dest.exists()
+    if existed:
+        existing = dest.read_text(encoding="utf-8", errors="ignore")
+        if existing == content:
+            return {
+                "status": "unchanged",
+                "path": str(dest),
+                "bytes": len(content.encode("utf-8")),
+                "changed": False,
+            }
+        if not force:
+            return {
+                "status": "exists",
+                "path": str(dest),
+                "bytes": len(existing.encode("utf-8")),
+                "changed": False,
+                "hint": f"Skill already exists at {dest} with local changes. Pass --force to overwrite.",
+            }
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(content, encoding="utf-8")
+    return {
+        "status": "updated" if existed else "created",
+        "path": str(dest),
+        "bytes": len(content.encode("utf-8")),
+        "changed": True,
+    }
+
+
+def _emit_skill_result(res: dict[str, Any], *, as_json: bool) -> None:
+    if as_json:
+        click.echo(json.dumps(res, indent=2))
+        if res["status"] == "exists":
+            sys.exit(1)
+        return
+    status = res["status"]
+    if status == "exists":
+        click.echo(f"ERROR: {res['hint']}", err=True)
+        sys.exit(1)
+    if status == "unchanged":
+        click.echo(f"lorexplore skill is already up to date: {res['path']}")
+        return
+    verb = "Updated" if status == "updated" else "Installed"
+    click.echo(f"{verb} lorexplore skill: {res['path']} ({res['bytes']} bytes)")
+
+
+@click.command("init-skill")
+@click.option(
+    "--target",
+    type=click.Choice(SKILL_TARGETS),
+    default="agents",
+    show_default=True,
+    help="Agent skill convention to target (agents, antigravity, claude, cursor).",
+)
+@click.option(
+    "--global",
+    "global_scope",
+    is_flag=True,
+    help="Install to user-global skill directory instead of the repository.",
+)
+@click.option(
+    "-o",
+    "--output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Custom output directory or SKILL.md path (cannot be combined with --global).",
+)
+@click.option("--force", is_flag=True, help="Overwrite an existing modified SKILL.md.")
+@click.option("--print", "print_only", is_flag=True, help="Print SKILL.md to stdout without writing.")
+@click.pass_context
+def init_skill_command(
+    ctx: click.Context,
+    target: str,
+    global_scope: bool,
+    output: Path | None,
+    force: bool,
+    print_only: bool,
+) -> None:
+    """Install the portable lorexplore agent skill (SKILL.md) for coding agents."""
+    as_json = bool(ctx.obj.get("as_json", False)) if isinstance(ctx.obj, dict) else False
+    if output is not None and global_scope:
+        raise click.UsageError("--output cannot be combined with --global.")
+    if print_only:
+        content = load_skill_template()
+        if as_json:
+            click.echo(json.dumps({"status": "ok", "target": target, "content": content}, indent=2))
+        else:
+            click.echo(content, nl=False)
+        return
+
+    repo_root = Path(ctx.obj["repo"]) if isinstance(ctx.obj, dict) and "repo" in ctx.obj else Path.cwd()
+    dest = resolve_skill_path(repo_root, target=target, global_scope=global_scope, output=output)
+    res = install_skill(dest, force=force)
+    res["target"] = target
+    res["scope"] = "custom" if output is not None else ("global" if global_scope else "workspace")
+    _emit_skill_result(res, as_json=as_json)
