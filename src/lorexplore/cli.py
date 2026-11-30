@@ -415,14 +415,19 @@ def decide(
 
 
 def _strip_existing_hook_block(content: str, start_marker: str, end_marker: str) -> str:
+    has_end_marker = end_marker in content
     new_lines: list[str] = []
     skipping = False
     for ln in content.splitlines(keepends=True):
-        if ln.strip() == start_marker:
+        stripped = ln.strip()
+        if stripped == start_marker:
             skipping = True
             continue
+        if stripped == end_marker:
+            skipping = False
+            continue
         if skipping:
-            if ln.strip() == end_marker or "sync --quiet" in ln:
+            if not has_end_marker and "sync --quiet" in ln:
                 skipping = False
             continue
         new_lines.append(ln)
@@ -434,7 +439,7 @@ def _upsert_hook_file(hook_path: Path, start_marker: str, end_marker: str, block
         hook_path.write_text("#!/bin/sh\n\n" + block, encoding="utf-8")
     else:
         content = hook_path.read_text(encoding="utf-8", errors="ignore")
-        if start_marker in content:
+        if start_marker in content or end_marker in content:
             base = _strip_existing_hook_block(content, start_marker, end_marker)
             prefix = base + "\n\n" if base else "#!/bin/sh\n\n"
             hook_path.write_text(prefix + block, encoding="utf-8")
@@ -465,12 +470,13 @@ def install_hooks(ctx: click.Context, async_mode: bool) -> None:
     lxp_bin = Path(sys.argv[0]).resolve()
     start_marker = "# lorexplore-incremental-sync"
     end_marker = "# end-lorexplore-incremental-sync"
+    resolve_repo_line = f'_lxp_repo="$(git rev-parse --show-toplevel 2>/dev/null || printf \'%s\' "{repo}")"'
     cmd = (
-        f'nohup "{lxp_bin}" --repo "{repo}" sync --quiet </dev/null >/dev/null 2>&1 &'
+        f'nohup "{lxp_bin}" --repo "$_lxp_repo" sync --quiet </dev/null >/dev/null 2>&1 &'
         if async_mode
-        else f'"{lxp_bin}" --repo "{repo}" sync --quiet >/dev/null 2>&1 || true'
+        else f'"{lxp_bin}" --repo "$_lxp_repo" sync --quiet >/dev/null 2>&1 || true'
     )
-    block = f"{start_marker}\n{cmd}\n{end_marker}\n"
+    block = f"{start_marker}\n{resolve_repo_line}\n{cmd}\n{end_marker}\n"
     updated = ["post-commit", "post-merge", "post-checkout"]
     for hook_name in updated:
         _upsert_hook_file(hooks_dir / hook_name, start_marker, end_marker, block)
