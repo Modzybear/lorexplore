@@ -1,0 +1,156 @@
+[build-system]
+requires = ["hatchling>=1.29.0", "hatch-vcs>=0.5.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lorexplore"
+dynamic = ["version"]
+description = "Local-first codebase intelligence, git archaeology, temporal co-change coupling, and progressive-disclosure MCP/CLI engine."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Andrew Burnett" }]
+keywords = ["mcp", "cli", "git", "code-intelligence", "ast", "tree-sitter", "sqlite", "fts5"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: Software Development :: Version Control :: Git",
+]
+dependencies = [
+    "click>=8.5.0,<9",
+    "mcp>=2.3.0,<3",
+    "tree-sitter>=0.25.0,<0.27",
+    "tree-sitter-bash>=0.25.1",
+    "tree-sitter-go>=0.25.0",
+    "tree-sitter-javascript>=0.23.0",
+    "tree-sitter-python>=0.23.0",
+    "tree-sitter-rust>=0.23.0",
+    "tree-sitter-typescript>=0.23.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Modzybear/lorexplore"
+Repository = "https://github.com/Modzybear/lorexplore"
+Issues = "https://github.com/Modzybear/lorexplore/issues"
+
+[project.optional-dependencies]
+polyglot = [
+    "tree-sitter-language-pack>=1.28.0,<2",
+]
+dev = [
+    "bandit[toml]>=1.9.4",
+    "complexipy>=2.0.0",
+    "hypothesis>=6.0",
+    "mypy>=2.4.1",
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "ruff>=0.17.0",
+]
+
+[dependency-groups]
+dev = [
+    "bandit[toml]>=1.9.4",
+    "complexipy>=2.0.0",
+    "hypothesis>=6.0",
+    "mypy>=2.4.1",
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "ruff>=0.17.0",
+]
+eval = [
+    "dspy>=3.2.0",
+    "gepa; python_version < '3.15'",
+    "inspect-ai",
+    "mlflow>=3.7.0",
+]
+
+[project.scripts]
+lorexplore = "lorexplore.cli:main"
+lxp = "lorexplore.cli:main"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.version.raw-options]
+local_scheme = "no-local-version"
+fallback_version = "0.0.0.dev0"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lorexplore"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "S", "SIM", "RUF", "C901", "PLR0912", "PLR0915"]
+ignore = [
+    "E501",   # Line length handled pragmatically for docstrings/SQL literals
+    "S603",   # Subprocess calls use explicit argv lists (shell=False)
+    "S607",   # System `git` binary invoked intentionally via PATH
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.ruff.lint.pylint]
+max-branches = 12
+max-statements = 50
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S108", "C901", "PLR0912", "PLR0915"]
+"evals/**" = ["S101"]
+
+[tool.complexipy]
+paths = ["src", "evals", "scripts"]
+max-complexity-allowed = 15
+failed = true
+sort = "desc"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = [
+    "tree_sitter",
+    "tree_sitter.*",
+    "tree_sitter_python",
+    "tree_sitter_typescript",
+    "tree_sitter_javascript",
+    "tree_sitter_go",
+    "tree_sitter_rust",
+    "tree_sitter_bash",
+    "tree_sitter_language_pack",
+    "dspy",
+    "dspy.*",
+    "gepa",
+    "gepa.*",
+    "inspect_ai",
+    "inspect_ai.*",
+    "mlflow",
+    "mlflow.*",
+]
+ignore_missing_imports = true
+
+[tool.bandit]
+exclude_dirs = ["tests", "evals"]
+skips = [
+    "B404",  # subprocess module imported intentionally for system git plumbing
+    "B603",  # subprocess.run uses shell=False with explicit argv list
+    "B607",  # system git binary invoked intentionally via PATH
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
