@@ -84,21 +84,66 @@ def install_skill(dest: Path, *, force: bool = False) -> dict[str, Any]:
     }
 
 
+def check_skill(dest: Path) -> dict[str, Any]:
+    """Compare an installed `SKILL.md` against the packaged template without writing."""
+    expected = load_skill_template()
+    if not dest.is_file():
+        return {
+            "status": "missing",
+            "path": str(dest),
+            "up_to_date": False,
+            "hint": f"Skill not installed at {dest}. Run `lxp init-skill` to install.",
+        }
+    current = dest.read_text(encoding="utf-8", errors="ignore")
+    if current == expected:
+        return {
+            "status": "up_to_date",
+            "path": str(dest),
+            "bytes": len(expected.encode("utf-8")),
+            "up_to_date": True,
+        }
+    return {
+        "status": "outdated",
+        "path": str(dest),
+        "bytes": len(current.encode("utf-8")),
+        "up_to_date": False,
+        "hint": f"Skill at {dest} differs from the packaged template. Run `lxp init-skill --force` to refresh.",
+    }
+
+
 def _emit_skill_result(res: dict[str, Any], *, as_json: bool) -> None:
+    failing = res["status"] in ("exists", "missing", "outdated")
     if as_json:
         click.echo(json.dumps(res, indent=2))
-        if res["status"] == "exists":
+        if failing:
             sys.exit(1)
         return
     status = res["status"]
-    if status == "exists":
+    if failing:
         click.echo(f"ERROR: {res['hint']}", err=True)
         sys.exit(1)
-    if status == "unchanged":
-        click.echo(f"lorexplore skill is already up to date: {res['path']}")
+    if status in ("unchanged", "up_to_date"):
+        click.echo(f"lorexplore skill is up to date: {res['path']}")
         return
     verb = "Updated" if status == "updated" else "Installed"
     click.echo(f"{verb} lorexplore skill: {res['path']} ({res['bytes']} bytes)")
+
+
+def _validate_init_skill_flags(
+    *, output: Path | None, global_scope: bool, check_only: bool, print_only: bool, force: bool
+) -> None:
+    if output is not None and global_scope:
+        raise click.UsageError("--output cannot be combined with --global.")
+    if check_only and (print_only or force):
+        raise click.UsageError("--check cannot be combined with --print or --force.")
+
+
+def _emit_printed_skill(*, target: str, as_json: bool) -> None:
+    content = load_skill_template()
+    if as_json:
+        click.echo(json.dumps({"status": "ok", "target": target, "content": content}, indent=2))
+    else:
+        click.echo(content, nl=False)
 
 
 @click.command("init-skill")
@@ -123,6 +168,9 @@ def _emit_skill_result(res: dict[str, Any], *, as_json: bool) -> None:
     help="Custom output directory or SKILL.md path (cannot be combined with --global).",
 )
 @click.option("--force", is_flag=True, help="Overwrite an existing modified SKILL.md.")
+@click.option(
+    "--check", "check_only", is_flag=True, help="Exit 0 if installed SKILL.md matches template, else 1."
+)
 @click.option("--print", "print_only", is_flag=True, help="Print SKILL.md to stdout without writing.")
 @click.pass_context
 def init_skill_command(
@@ -131,23 +179,22 @@ def init_skill_command(
     global_scope: bool,
     output: Path | None,
     force: bool,
+    check_only: bool,
     print_only: bool,
 ) -> None:
     """Install the portable lorexplore agent skill (SKILL.md) for coding agents."""
-    as_json = bool(ctx.obj.get("as_json", False)) if isinstance(ctx.obj, dict) else False
-    if output is not None and global_scope:
-        raise click.UsageError("--output cannot be combined with --global.")
+    _validate_init_skill_flags(
+        output=output, global_scope=global_scope, check_only=check_only, print_only=print_only, force=force
+    )
+    ctx_obj = ctx.obj if isinstance(ctx.obj, dict) else {}
+    as_json = bool(ctx_obj.get("as_json", False))
     if print_only:
-        content = load_skill_template()
-        if as_json:
-            click.echo(json.dumps({"status": "ok", "target": target, "content": content}, indent=2))
-        else:
-            click.echo(content, nl=False)
+        _emit_printed_skill(target=target, as_json=as_json)
         return
 
-    repo_root = Path(ctx.obj["repo"]) if isinstance(ctx.obj, dict) and "repo" in ctx.obj else Path.cwd()
+    repo_root = Path(ctx_obj["repo"]) if "repo" in ctx_obj else Path.cwd()
     dest = resolve_skill_path(repo_root, target=target, global_scope=global_scope, output=output)
-    res = install_skill(dest, force=force)
+    res = check_skill(dest) if check_only else install_skill(dest, force=force)
     res["target"] = target
     res["scope"] = "custom" if output is not None else ("global" if global_scope else "workspace")
     _emit_skill_result(res, as_json=as_json)

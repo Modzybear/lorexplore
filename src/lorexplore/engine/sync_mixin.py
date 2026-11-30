@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..docs_miner import mine_docs
-from ..git_miner import get_dirty_status, get_head_sha, list_tracked_files, mine_commits
+from ..git_miner import (
+    get_dirty_status,
+    get_head_sha,
+    get_installed_hooks,
+    list_tracked_files,
+    mine_commits,
+)
 from ..models import RequestContext, make_response
 from ..pagerank import compute_file_pagerank
 from ..parser import IGNORED_DIRS, MAX_PARSE_BYTES, ParsedFile, detect_lang, parse_file
@@ -240,3 +246,24 @@ class _SyncMixin:
             return
         if not self.store.has_any_files(ctx.repo_id):
             self.sync(ctx, incremental=False)
+
+    def repo_status(self, ctx: RequestContext | None = None) -> dict[str, Any]:
+        """Return index stats plus live HEAD staleness, dirty count, and git hook diagnostics."""
+        ctx = ctx or RequestContext(read_only=self.read_only)
+        stats = self.store.get_stats(ctx.repo_id)
+        head_sha = get_head_sha(self.repo_root)
+        indexed_sha = stats.get("last_indexed_sha")
+        index_stale = bool(head_sha and indexed_sha != head_sha)
+        modified, deleted = get_dirty_status(self.repo_root)
+        dirty_paths = sorted(set(modified) | set(deleted))
+        hooks = get_installed_hooks(self.repo_root)
+        freshness: Literal["clean", "dirty_overlay"] = "dirty_overlay" if dirty_paths else "clean"
+        payload = {
+            **stats,
+            "repo": str(self.repo_root),
+            "head_sha": head_sha,
+            "index_stale": index_stale,
+            "dirty_files": len(dirty_paths),
+            "hooks_installed": hooks,
+        }
+        return make_response("ok", payload, freshness=freshness, dirty_paths=dirty_paths)

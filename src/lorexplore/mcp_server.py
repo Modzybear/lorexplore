@@ -178,7 +178,7 @@ def _register_read_tools(mcp: MCPServer, run: _Runner) -> None:
         max_tokens: int = 2000,
         repo: str | None = None,
     ) -> dict[str, Any]:
-        """Batch-read AST skeletons or exact bodies for symbol IDs, fqnames, paths, or path:start-end."""
+        """Batch-read AST skeletons or exact bodies for symbol IDs, fqnames, paths, path:symbol, or path:start-end."""
         return run(
             "read_symbol",
             repo=repo,
@@ -361,9 +361,6 @@ def create_mcp_server(
         ctx = RequestContext(repo_id=repo_id, actor="mcp", read_only=read_only)
         try:
             with LoreEngine(target_repo, db_path=effective_db, read_only=read_only) as eng:
-                if fn_name == "repo_status":
-                    stats = eng.store.get_stats(ctx.repo_id)
-                    return make_response("ok", {**stats, "repo": str(target_repo)})
                 return cast(dict[str, Any], getattr(eng, fn_name)(ctx, **kwargs))
         except FileNotFoundError:
             return make_response(
