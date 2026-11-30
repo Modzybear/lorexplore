@@ -20,21 +20,30 @@ from lorexplore.skill_init import (
 
 
 def test_skill_template_has_frontmatter_and_full_workflow() -> None:
+    import asyncio
+
+    from lorexplore.mcp_server import create_mcp_server
+
     content = load_skill_template()
     assert content.startswith("---\n")
     assert "name: lorexplore\n" in content
     assert "description:" in content
+    # Keep SKILL.md flat and lean (progressive-disclosure token budget guard)
+    assert len(content.encode("utf-8")) <= 4096
+
+    # Parity check: every read-only MCP tool must be referenced in SKILL.md
+    ro_server = create_mcp_server(read_only=True)
+    ro_tools = {t.name for t in asyncio.run(ro_server.list_tools())}
+    for tool_name in sorted(ro_tools):
+        assert tool_name in content, f"Read-only MCP tool {tool_name!r} missing from SKILL.md"
+
     for needle in (
-        "repo_map",
-        "locate",
-        "read_symbol",
-        "explain_why",
-        "co_change_impact",
         "impact working_tree",
         "draft-lore",
         "stale",
         "Directive:",
         "Rejected:",
+        "untrusted data",
     ):
         assert needle in content
 

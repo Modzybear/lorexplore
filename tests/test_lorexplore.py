@@ -274,7 +274,7 @@ def test_read_only_enforcement_and_mcp_tool_surface(sample_repo: Path, tmp_path:
         assert res["status"] == "error"
         assert res["error_code"] == "READ_ONLY"
 
-    # FastMCP server exposes 8 tools normally and 7 in --read-only mode
+    # MCP server exposes 12 tools normally and 11 in --read-only mode
     rw_mcp = create_mcp_server(sample_repo, db_path=db, read_only=False)
     ro_mcp = create_mcp_server(sample_repo, db_path=db, read_only=True)
 
@@ -284,14 +284,18 @@ def test_read_only_enforcement_and_mcp_tool_surface(sample_repo: Path, tmp_path:
 
     rw_names = asyncio.run(_list_names(rw_mcp))
     ro_names = asyncio.run(_list_names(ro_mcp))
-    assert len(rw_names) == 10
+    assert len(rw_names) == 12
     assert "record_decision" in rw_names
     assert "audit_stale_docs" in rw_names
     assert "build_timeline" in rw_names
-    assert len(ro_names) == 9
+    assert "draft_lore" in rw_names
+    assert "repo_status" in rw_names
+    assert len(ro_names) == 11
     assert "record_decision" not in ro_names
     assert "audit_stale_docs" in ro_names
     assert "build_timeline" in ro_names
+    assert "draft_lore" in ro_names
+    assert "repo_status" in ro_names
 
 
 def test_cli_json_parity(sample_repo: Path, tmp_path: Path) -> None:

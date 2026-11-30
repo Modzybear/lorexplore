@@ -264,6 +264,7 @@ def test_cli_and_mcp_tool_invocations(tmp_path: Path) -> None:
     # Invoke every registered MCP tool directly via MCPServer._tool_manager (covers mcp_server.py tool wrappers!)
     mcp_rw = create_mcp_server(repo, db_path=db, read_only=False)
     tools = {t.name: t.fn for t in mcp_rw._tool_manager.list_tools()}
+    assert tools["repo_status"]()["status"] == "ok"
     assert tools["repo_map"](focus_paths=["src"])["status"] == "ok"
     assert tools["locate"](query="compute_score")["status"] == "ok"
     assert tools["read_symbol"](targets=["src/core.py"])["status"] == "ok"
@@ -272,6 +273,7 @@ def test_cli_and_mcp_tool_invocations(tmp_path: Path) -> None:
     assert tools["co_change_impact"](target="src/core.py")["status"] == "ok"
     assert tools["search_history"](query="core")["status"] == "ok"
     assert tools["audit_stale_docs"](min_churn=1)["status"] in ("ok", "empty")
+    assert tools["draft_lore"](staged=False)["status"] in ("ok", "empty")
     assert tools["build_timeline"](target="src")["status"] == "ok"
     assert (
         tools["record_decision"](

@@ -122,6 +122,7 @@ def main(ctx: click.Context, repo: str, db: str | None, as_json: bool, read_only
     """lorexplore (lxp) — Local-first codebase intelligence & git archaeology CLI."""
     ctx.ensure_object(dict)
     ctx.obj["repo"] = str(Path(repo).expanduser().resolve())
+    ctx.obj["repo_explicit"] = ctx.get_parameter_source("repo") == click.core.ParameterSource.COMMANDLINE
     ctx.obj["db"] = db
     ctx.obj["as_json"] = as_json
     ctx.obj["read_only"] = read_only

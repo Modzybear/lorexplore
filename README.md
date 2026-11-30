@@ -129,24 +129,30 @@ lxp init-skill --print
 
 ## MCP Server
 
-Runs on the official MIT `mcp` SDK (`MCPServer`). Defaults to zero-socket `stdio`; `--read-only` opens SQLite read-only and omits `record_decision`.
+Runs on the official MIT `mcp` SDK (`MCPServer`). Defaults to zero-socket `stdio`; `--read-only` opens SQLite read-only and omits `record_decision` (`11` read-only tools vs `12`).
+
+- **Multi-repo mode (recommended for global agent configs):** Omit `--repo` (or pass `--multi-repo`) and bound access with repeatable `--allow-root <dir>` flags. Every tool accepts an optional `repo` argument.
+- **Single-repo pinned mode:** Pass `--repo /path/to/repo` without `--multi-repo` to strictly restrict queries to that repository.
 
 ```bash
-# Recommended for IDE / agent clients (stdio, zero sockets)
+# Global multi-repo stdio server bounded to ~/workspace
+lxp --read-only serve --allow-root ~/workspace
+
+# Strictly pinned single-repo stdio server
 lxp --repo /path/to/repo --read-only serve
 
 # Optional localhost-only stateless Streamable HTTP (DNS-rebinding Host/Origin guard)
-lxp --repo /path/to/repo --read-only serve --transport streamable-http --host 127.0.0.1 --port 8770
+lxp --read-only serve --allow-root ~/workspace --transport streamable-http --host 127.0.0.1 --port 8770
 ```
 
-Example MCP client configuration:
+Example global MCP client configuration (multi-repo):
 
 ```json
 {
   "mcpServers": {
     "lorexplore": {
       "command": "lxp",
-      "args": ["--repo", "/path/to/repo", "--read-only", "serve"]
+      "args": ["--read-only", "serve", "--allow-root", "/path/to/workspaces"]
     }
   }
 }
@@ -154,8 +160,11 @@ Example MCP client configuration:
 
 ### Tool Surface
 
+Every tool accepts an optional `repo` path in multi-repo mode:
+
 | Tool | Purpose | Read-Only |
 | :--- | :--- | :---: |
+| `repo_status` | Index health, last indexed SHA, object counts, and DB location | Yes |
 | `repo_map` | Personalized PageRank file/signature skeleton map | Yes |
 | `locate` | RRF search across symbols, commits, and ADRs | Yes |
 | `read_symbol` | Batch AST skeletons or exact line/symbol bodies | Yes |
@@ -164,6 +173,7 @@ Example MCP client configuration:
 | `co_change_impact` | Pre-edit blast radius (static callers + temporal co-change) | Yes |
 | `search_history` | FTS5 search over commits, Lore trailers, and ADRs | Yes |
 | `audit_stale_docs` | Flags active docs with deleted or heavily churned file refs | Yes |
+| `draft_lore` | Drafts Lore commit trailers + pre-commit invariant/co-change checklist | Yes |
 | `build_timeline` | Chronological SHA-anchored feed for onboarding or synthesis | Yes |
 | `record_decision` | Records a bi-temporal decision and emits Lore trailers | No |
 
