@@ -110,6 +110,23 @@ lxp timeline --target src/auth --since 30d
 lxp draft-lore
 ```
 
+## Agent Skills
+
+Install the packaged progressive-disclosure `SKILL.md` so coding agents orient with `map`/`locate`/`read`, check `why`/`impact` before editing, and run `impact working_tree` + `draft-lore` + `stale` before committing:
+
+```bash
+# Workspace-local skill (.agents/skills/lorexplore/SKILL.md)
+lxp init-skill
+
+# Global skill for a specific agent runtime
+lxp init-skill --target antigravity --global   # ~/.gemini/config/skills/lorexplore/SKILL.md
+lxp init-skill --target claude --global        # ~/.claude/skills/lorexplore/SKILL.md
+lxp init-skill --target cursor --global        # ~/.cursor/skills/lorexplore/SKILL.md
+
+# Preview without writing
+lxp init-skill --print
+```
+
 ## MCP Server
 
 Runs on the official MIT `mcp` SDK (`MCPServer`). Defaults to zero-socket `stdio`; `--read-only` opens SQLite read-only and omits `record_decision`.
