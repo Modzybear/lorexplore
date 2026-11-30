@@ -157,16 +157,22 @@ def sync(ctx: click.Context, full: bool, max_cochange_files: int, quiet: bool) -
 @main.command()
 @click.pass_context
 def status(ctx: click.Context) -> None:
-    """Show index health, stats, and DB location."""
+    """Show index health, staleness, hooks, stats, and DB location."""
     eng, rctx = _open_engine(ctx)
     with eng:
-        stats = eng.store.get_stats(rctx.repo_id)
+        res = eng.repo_status(rctx)
+    stats = res["data"]
     if ctx.obj["as_json"]:
         click.echo(json.dumps(stats, indent=2))
         return
+    stale_note = " [STALE — run `lxp sync`]" if stats["index_stale"] else ""
+    hooks = stats["hooks_installed"]
+    hooks_note = ", ".join(hooks) if hooks else "none (run `lxp install-hooks`)"
     click.echo(
         f"lorexplore index @ {stats['db_path']} ({stats['db_size_kb']} KB)\n"
-        f"  HEAD indexed : {stats['last_indexed_sha'] or 'never'}\n"
+        f"  HEAD indexed : {stats['last_indexed_sha'] or 'never'}{stale_note}\n"
+        f"  HEAD live    : {stats['head_sha'] or 'none'} (dirty={stats['dirty_files']})\n"
+        f"  Git hooks    : {hooks_note}\n"
         f"  Updated UTC  : {stats['indexed_at_utc'] or 'never'}\n"
         f"  Counts       : files={stats['files']}, symbols={stats['symbols']}, "
         f"edges={stats['code_edges']}, commits={stats['commits']}, "
@@ -447,11 +453,14 @@ def _upsert_hook_file(hook_path: Path, start_marker: str, end_marker: str, block
 @click.pass_context
 def install_hooks(ctx: click.Context, async_mode: bool) -> None:
     """Install portable POSIX git hooks for automatic incremental sync on commit/merge/checkout."""
+    from .git_miner import get_git_hooks_dir
+
     repo = Path(ctx.obj["repo"])
-    hooks_dir = repo / ".git" / "hooks"
-    if not hooks_dir.is_dir():
-        click.echo(f"ERROR: Not a git repository with .git/hooks: {repo}", err=True)
+    hooks_dir = get_git_hooks_dir(repo)
+    if hooks_dir is None:
+        click.echo(f"ERROR: Not a git repository: {repo}", err=True)
         sys.exit(1)
+    hooks_dir.mkdir(parents=True, exist_ok=True)
 
     lxp_bin = Path(sys.argv[0]).resolve()
     start_marker = "# lorexplore-incremental-sync"

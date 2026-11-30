@@ -95,6 +95,39 @@ def get_head_sha(repo_root: Path) -> str | None:
     return proc.stdout.strip() or None
 
 
+_LORE_HOOK_NAMES: tuple[str, ...] = ("post-commit", "post-merge", "post-checkout")
+_LORE_HOOK_MARKER = "# lorexplore-incremental-sync"
+
+
+def get_git_hooks_dir(repo_root: Path) -> Path | None:
+    """Resolve the active git hooks directory (supports linked worktrees and core.hooksPath)."""
+    if not is_git_repo(repo_root):
+        return None
+    proc = _run_git_proc(repo_root, ["rev-parse", "--git-path", "hooks"])
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.strip()
+    if not raw:
+        return None
+    hooks_path = Path(raw)
+    return hooks_path if hooks_path.is_absolute() else (repo_root / hooks_path).resolve()
+
+
+def get_installed_hooks(repo_root: Path) -> list[str]:
+    """Return the subset of lorexplore lifecycle hooks currently installed in `repo_root`."""
+    hooks_dir = get_git_hooks_dir(repo_root)
+    if hooks_dir is None or not hooks_dir.is_dir():
+        return []
+    installed: list[str] = []
+    for name in _LORE_HOOK_NAMES:
+        hook_file = hooks_dir / name
+        if hook_file.is_file() and _LORE_HOOK_MARKER in hook_file.read_text(
+            encoding="utf-8", errors="ignore"
+        ):
+            installed.append(name)
+    return installed
+
+
 def _record_dirty_entry(
     repo_root: Path,
     xy: str,

@@ -123,8 +123,9 @@ lxp init-skill --target antigravity --global   # ~/.gemini/config/skills/lorexpl
 lxp init-skill --target claude --global        # ~/.claude/skills/lorexplore/SKILL.md
 lxp init-skill --target cursor --global        # ~/.cursor/skills/lorexplore/SKILL.md
 
-# Preview without writing
+# Preview without writing or verify installed skill is up to date
 lxp init-skill --print
+lxp init-skill --target antigravity --global --check
 ```
 
 ## MCP Server

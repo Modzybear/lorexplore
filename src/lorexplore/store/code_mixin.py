@@ -193,9 +193,9 @@ class _CodeStoreMixin:
             return [dict(r) for r in rows]
         rows = self.conn.execute(
             """SELECT id, file_path, fqname, name, kind, signature, doc_summary, start_line, end_line
-               FROM symbols WHERE repo_id = ? AND (fqname = ? OR name = ?)
-               ORDER BY CASE WHEN fqname = ? THEN 0 ELSE 1 END, file_path ASC LIMIT 10""",
-            (repo_id, ref, ref, ref),
+               FROM symbols WHERE repo_id = ? AND (fqname = ? OR name = ? OR fqname LIKE ?)
+               ORDER BY CASE WHEN fqname = ? THEN 0 WHEN name = ? THEN 1 ELSE 2 END, file_path ASC LIMIT 10""",
+            (repo_id, ref, ref, f"%.{ref}", ref, ref),
         ).fetchall()
         return [dict(r) for r in rows]
 

@@ -335,6 +335,41 @@ class _CodeQueryMixin:
     # Tool 3: read_symbol
     # ------------------------------------------------------------------
 
+    def _match_symbol_in_file(
+        self, rel_path: str, sym_ref: str, repo_id: str
+    ) -> tuple[str, int, int, str] | None:
+        parsed = self._parse_single_dirty(rel_path)
+        candidates: list[dict[str, Any]]
+        if parsed is not None:
+            candidates = [
+                {
+                    "file_path": rel_path,
+                    "fqname": s.fqname,
+                    "name": s.name,
+                    "start_line": s.start_line,
+                    "end_line": s.end_line,
+                }
+                for s in parsed.symbols
+            ]
+        else:
+            candidates = self.store.get_symbols_for_file(rel_path, repo_id)
+        suffix = f".{sym_ref}"
+        for sym in candidates:
+            fq = str(sym["fqname"])
+            if fq == sym_ref or str(sym["name"]) == sym_ref or fq.endswith(suffix):
+                return str(sym["file_path"]), int(sym["start_line"]), int(sym["end_line"]), fq
+        return None
+
+    def _resolve_file_symbol_target(self, raw: str, repo_id: str) -> tuple[str, int, int, str] | None:
+        m = re.match(r"^(.+?)::?([A-Za-z_][A-Za-z0-9_.]*)$", raw)
+        if not m:
+            return None
+        rel_path = m.group(1).replace("\\", "/").lstrip("./")
+        sym_ref = m.group(2)
+        if not rel_path or not (self.repo_root / rel_path).is_file():
+            return None
+        return self._match_symbol_in_file(rel_path, sym_ref, repo_id)
+
     def _resolve_read_target(self, raw: str, repo_id: str) -> tuple[str, int, int, str] | None:
         m = re.match(r"^(.+?):(\d+)(?:-(\d+))?$", raw)
         if m and (self.repo_root / m.group(1)).is_file():
@@ -345,6 +380,9 @@ class _CodeQueryMixin:
         if (self.repo_root / raw).is_file():
             lines = (self.repo_root / raw).read_text(encoding="utf-8", errors="ignore").splitlines()
             return raw, 1, max(1, len(lines)), raw
+        file_sym = self._resolve_file_symbol_target(raw, repo_id)
+        if file_sym is not None:
+            return file_sym
         syms = self.store.get_symbol_by_ref(raw, repo_id)
         if syms:
             top = syms[0]
@@ -439,6 +477,14 @@ class _CodeQueryMixin:
 
         found_count = sum(1 for x in items if x.get("found"))
         status: Literal["ok", "empty"] = "ok" if found_count > 0 else "empty"
+        miss_hint: str | None = None
+        if status == "empty":
+            missed = ", ".join(str(x["target"]) for x in items[:4])
+            miss_hint = (
+                f"Target(s) not found: {missed}. "
+                "Use path, path:start-end, path:symbol, path::Class.method, fqname, or symbol ID "
+                "(or run locate first)."
+            )
         return make_response(
             status,
             {"items": items},
@@ -448,6 +494,7 @@ class _CodeQueryMixin:
             total_matches=found_count,
             budget_tokens=max_tokens,
             estimated_tokens=used_tokens,
+            hint=miss_hint,
         )
 
     # ------------------------------------------------------------------

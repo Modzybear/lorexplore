@@ -156,10 +156,28 @@ def test_cli_init_skill_workspace_global_print_and_json(
 
     r_same = runner.invoke(cli_main, ["--repo", str(repo), "init-skill"])
     assert r_same.exit_code == 0, r_same.output
-    assert "already up to date" in r_same.output
+    assert "up to date" in r_same.output
+
+    # --check reports up_to_date when synced, outdated when edited, missing when absent
+    r_chk_ok = runner.invoke(cli_main, ["--repo", str(repo), "--json", "init-skill", "--check"])
+    assert r_chk_ok.exit_code == 0, r_chk_ok.output
+    assert json.loads(r_chk_ok.output)["status"] == "up_to_date"
 
     # Modified file fails without --force (both human and --json), succeeds with --force
     ws_skill.write_text("# modified\n", encoding="utf-8")
+    r_chk_stale = runner.invoke(cli_main, ["--repo", str(repo), "init-skill", "--check"])
+    assert r_chk_stale.exit_code == 1
+    assert "--force" in r_chk_stale.output
+
+    r_chk_missing = runner.invoke(
+        cli_main, ["--repo", str(repo), "--json", "init-skill", "--target", "cursor", "--check"]
+    )
+    assert r_chk_missing.exit_code == 1
+    assert json.loads(r_chk_missing.output)["status"] == "missing"
+
+    r_bad_check = runner.invoke(cli_main, ["--repo", str(repo), "init-skill", "--check", "--force"])
+    assert r_bad_check.exit_code != 0
+    assert "cannot be combined" in r_bad_check.output
     r_conflict = runner.invoke(cli_main, ["--repo", str(repo), "init-skill"])
     assert r_conflict.exit_code == 1
     assert "--force" in r_conflict.output
