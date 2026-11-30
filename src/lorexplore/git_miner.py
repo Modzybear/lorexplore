@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 from .models import CommitFileRecord, CommitRecord, CommitSymbolRecord
+from .parser import is_test_path
 
 _REC_SEP = "\x1e"
 _FIELD_SEP = "\x1f"
@@ -90,6 +91,14 @@ def is_git_repo(repo_root: Path) -> bool:
 
 def get_head_sha(repo_root: Path) -> str | None:
     proc = _run_git_proc(repo_root, ["rev-parse", "HEAD"])
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def resolve_commit_sha(repo_root: Path, rev: str) -> str | None:
+    """Resolve a git commit ref or short SHA to its canonical 40-char SHA."""
+    proc = _run_git_proc(repo_root, ["rev-parse", "--verify", f"{rev}^{{commit}}"])
     if proc.returncode != 0:
         return None
     return proc.stdout.strip() or None
@@ -259,12 +268,23 @@ def _parse_unified_diff_symbols(
     both = added_syms & deleted_syms
     pure_added = added_syms - both
     pure_deleted = deleted_syms - both
+    mod_only = (modified_syms | both) - pure_added - pure_deleted
+
+    def _sym_rank(item: tuple[str, str]) -> tuple[bool, str, str]:
+        return (is_test_path(item[0]), item[0], item[1])
+
     records = [
-        *(CommitSymbolRecord(path=p, symbol_name=s, op="ADDED") for p, s in sorted(pure_added)),
-        *(CommitSymbolRecord(path=p, symbol_name=s, op="DELETED") for p, s in sorted(pure_deleted)),
+        *(
+            CommitSymbolRecord(path=p, symbol_name=s, op="ADDED")
+            for p, s in sorted(pure_added, key=_sym_rank)
+        ),
+        *(
+            CommitSymbolRecord(path=p, symbol_name=s, op="DELETED")
+            for p, s in sorted(pure_deleted, key=_sym_rank)
+        ),
         *(
             CommitSymbolRecord(path=p, symbol_name=s, op="MODIFIED")
-            for p, s in sorted((modified_syms | both) - pure_added - pure_deleted)
+            for p, s in sorted(mod_only, key=_sym_rank)
         ),
     ]
     return touched_paths, records[:limit]

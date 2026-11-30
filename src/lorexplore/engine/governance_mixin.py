@@ -10,11 +10,62 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..git_miner import extract_diff_summary, get_head_sha
-from ..models import DocLinkRecord, DocRecord, RequestContext, estimate_tokens, make_response
-from ..parser import ParsedFile
+from ..git_miner import extract_diff_summary, get_head_sha, resolve_commit_sha
+from ..models import (
+    CommitSymbolRecord,
+    DocLinkRecord,
+    DocRecord,
+    RequestContext,
+    estimate_tokens,
+    make_response,
+)
+from ..parser import ParsedFile, is_test_path
 from ..store import SQLiteStore
 from .common import fmt_date, pack_within_budget, parse_since_ts, slugify
+
+_TEST_BOILERPLATE_NAMES = frozenset(
+    {"setUp", "tearDown", "setUpClass", "tearDownClass", "setUpModule", "tearDownModule"}
+)
+_TEST_BOILERPLATE_PREFIXES = ("test_", "_make_", "_build_", "_mock_", "_fake_")
+
+
+def _is_test_boilerplate(name: str) -> bool:
+    return name in _TEST_BOILERPLATE_NAMES or name.startswith(_TEST_BOILERPLATE_PREFIXES)
+
+
+def _dedupe_ordered(names: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out
+
+
+def _select_draft_symbols(
+    sym_changes: Sequence[CommitSymbolRecord], op: str, *, limit: int = 10
+) -> list[str]:
+    """Prioritize production symbols ahead of tests and filter test boilerplate."""
+    matching = [s for s in sym_changes if s.op == op]
+    prod = _dedupe_ordered([s.symbol_name for s in matching if not is_test_path(s.path)])
+    tests_clean = _dedupe_ordered(
+        [s.symbol_name for s in matching if is_test_path(s.path) and not _is_test_boilerplate(s.symbol_name)]
+    )
+    if prod:
+        test_cap = min(2, max(0, limit - len(prod)))
+        return _dedupe_ordered(prod[:limit] + tests_clean[:test_cap])[:limit]
+    if tests_clean:
+        return tests_clean[:limit]
+    return _dedupe_ordered([s.symbol_name for s in matching])[:limit]
+
+
+def _empty_draft_hint(*, staged: bool, commit_sha: str | None) -> str:
+    if commit_sha:
+        return f"No file changes found in commit {commit_sha}."
+    if staged:
+        return "No staged changes found. Stage changes or pass --working-tree / --commit <sha>."
+    return "No uncommitted working-tree changes found. Make edits or pass --commit <sha>."
 
 
 def _resolve_doc_ref(ref: str, live_files: set[str], live_basenames: dict[str, list[str]]) -> str | None:
@@ -291,14 +342,19 @@ class _GovernanceMixin:
     # Lifecycle: draft_lore
     # ------------------------------------------------------------------
 
-    def _collect_path_directives(self, path: str, repo_id: str, seen_dirs: set[str]) -> list[str]:
+    def _collect_path_directives(
+        self, path: str, repo_id: str, seen_dirs: set[str], *, exclude_sha: str | None = None
+    ) -> list[str]:
         found: list[str] = []
         for c in self.store.get_commits_for_path(path, limit=5, repo_id=repo_id):
+            sha = str(c["sha"])
+            if exclude_sha and (sha == exclude_sha or sha.startswith(exclude_sha)):
+                continue
             tr = json.loads(c["trailers_json"] or "{}")
             for d_val in tr.get("Directive", []):
                 if d_val not in seen_dirs:
                     seen_dirs.add(d_val)
-                    found.append(f"[{str(c['sha'])[:8]}] {d_val}")
+                    found.append(f"[{sha[:8]}] {d_val}")
         return found
 
     def _collect_missed_companions(
@@ -321,7 +377,7 @@ class _GovernanceMixin:
         return found
 
     def _collect_lore_context(
-        self, changed_paths: list[str], repo_id: str
+        self, changed_paths: list[str], repo_id: str, *, exclude_sha: str | None = None
     ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
         changed_set = set(changed_paths)
         linked_plans: list[str] = []
@@ -336,7 +392,9 @@ class _GovernanceMixin:
                 if d["status"] == "ACTIVE" and d["path"] not in seen_plans:
                     seen_plans.add(d["path"])
                     linked_plans.append(f"{d['path']} ({d['title'][:80]})")
-            prior_directives.extend(self._collect_path_directives(p, repo_id, seen_dirs))
+            prior_directives.extend(
+                self._collect_path_directives(p, repo_id, seen_dirs, exclude_sha=exclude_sha)
+            )
             missed_companions.extend(self._collect_missed_companions(p, changed_set, seen_comp, repo_id))
         return linked_plans, prior_directives, missed_companions
 
@@ -357,23 +415,23 @@ class _GovernanceMixin:
             self.repo_root, staged=staged, commit_sha=commit_sha
         )
         if not changed_paths:
-            mode_desc = (
-                f"commit {commit_sha}" if commit_sha else ("staged diff" if staged else "working-tree diff")
-            )
             return make_response(
                 "empty",
                 {"changed_files": [], "lore_template": ""},
                 freshness=freshness,
                 dirty_paths=dirty_paths,
-                hint=f"No changes found in {mode_desc}. Stage changes or pass --working-tree / --commit <sha>.",
+                hint=_empty_draft_hint(staged=staged, commit_sha=commit_sha),
             )
 
-        linked_plans, prior_directives, missed_companions = self._collect_lore_context(
-            changed_paths, ctx.repo_id
+        resolved_exclude = (
+            resolve_commit_sha(self.repo_root, commit_sha) or commit_sha if commit_sha else None
         )
-        added_syms = [s.symbol_name for s in sym_changes if s.op == "ADDED"][:10]
-        deleted_syms = [s.symbol_name for s in sym_changes if s.op == "DELETED"][:10]
-        modified_syms = [s.symbol_name for s in sym_changes if s.op == "MODIFIED"][:10]
+        linked_plans, prior_directives, missed_companions = self._collect_lore_context(
+            changed_paths, ctx.repo_id, exclude_sha=resolved_exclude
+        )
+        added_syms = _select_draft_symbols(sym_changes, "ADDED", limit=10)
+        deleted_syms = _select_draft_symbols(sym_changes, "DELETED", limit=10)
+        modified_syms = _select_draft_symbols(sym_changes, "MODIFIED", limit=10)
 
         plan_hint = next(
             (f"Plan {pm.group(1)}" for lp in linked_plans if (pm := re.search(r"plan(\d+)", lp, re.I))),

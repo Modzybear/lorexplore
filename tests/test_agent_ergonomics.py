@@ -148,3 +148,157 @@ def test_worktree_install_hooks_and_status_staleness_diagnostics(tmp_path: Path)
     plain.mkdir()
     assert get_git_hooks_dir(plain) is None
     assert get_installed_hooks(plain) == []
+
+
+def test_install_hooks_no_orphaned_end_markers_and_dynamic_toplevel(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    runner = CliRunner()
+    hook = repo / ".git" / "hooks" / "post-commit"
+
+    # Simulate a pre-existing hook with custom user logic and stacked orphaned end markers
+    hook.write_text(
+        "#!/bin/sh\n"
+        "echo user-hook\n"
+        "# end-lorexplore-incremental-sync\n"
+        "# end-lorexplore-incremental-sync\n"
+        "# lorexplore-incremental-sync\n"
+        '"/old/lxp" --repo "/old" sync --quiet >/dev/null 2>&1 || true\n'
+        "# end-lorexplore-incremental-sync\n",
+        encoding="utf-8",
+    )
+
+    for args in (["install-hooks"], ["install-hooks", "--async"], ["install-hooks"]):
+        res = runner.invoke(cli_main, ["--repo", str(repo), *args])
+        assert res.exit_code == 0, res.output
+        text = hook.read_text(encoding="utf-8")
+        assert text.count("# lorexplore-incremental-sync") == 1
+        assert text.count("# end-lorexplore-incremental-sync") == 1
+        assert "echo user-hook" in text
+        assert "git rev-parse --show-toplevel" in text
+
+    # Legacy single-line hook block without end marker is also replaced cleanly
+    hook.write_text(
+        "#!/bin/sh\n"
+        "# lorexplore-incremental-sync\n"
+        '"/legacy/lxp" --repo "/legacy" sync --quiet >/dev/null 2>&1 || true\n'
+        "echo keep-after-legacy\n",
+        encoding="utf-8",
+    )
+    res_legacy = runner.invoke(cli_main, ["--repo", str(repo), "install-hooks"])
+    assert res_legacy.exit_code == 0, res_legacy.output
+    legacy_text = hook.read_text(encoding="utf-8")
+    assert "echo keep-after-legacy" in legacy_text
+    assert legacy_text.count("# lorexplore-incremental-sync") == 1
+    assert legacy_text.count("# end-lorexplore-incremental-sync") == 1
+
+
+def test_draft_lore_prioritizes_prod_symbols_excludes_self_directive_and_fixes_hints(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / "z_engine").mkdir()
+    (repo / "z_engine" / "adapter.py").write_text("def seed_port() -> int:\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(
+        repo,
+        "commit",
+        "-m",
+        "feat: seed adapter\n\nDirective: Preserve deterministic port ordering.",
+    )
+
+    # Commit B adds production symbols in `z_engine/` (alphabetically AFTER `tests/`)
+    # plus 12 test symbols in `tests/` that would previously crowd out production symbols
+    (repo / "z_engine" / "adapter.py").write_text(
+        '''"""Production service adapter."""
+
+
+class ServiceAdapter:
+    def submit_request(self, payload: str) -> bool:
+        return bool(payload)
+
+
+def build_service_ports() -> list[str]:
+    return ["primary"]
+''',
+        encoding="utf-8",
+    )
+    (repo / "tests").mkdir()
+    test_methods = "\n".join(
+        f"    def test_case_{i}(self) -> None:\n        assert {i} >= 0\n" for i in range(9)
+    )
+    (repo / "tests" / "test_adapter.py").write_text(
+        "def _make_mock_client() -> object:\n    return object()\n\n"
+        "class TestServiceAdapter:\n"
+        "    def setUp(self) -> None:\n        pass\n"
+        "    def tearDown(self) -> None:\n        pass\n"
+        f"{test_methods}",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(
+        repo,
+        "commit",
+        "-m",
+        "feat: add ServiceAdapter\n\nDirective: Commit B own directive must not appear as prior.",
+    )
+    commit_b = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    db = tmp_path / "draft.db"
+    with LoreEngine(repo, db_path=db) as eng:
+        eng.sync(incremental=False)
+
+        # Clean tree hints match the requested mode
+        empty_wt = eng.draft_lore(staged=False)
+        assert empty_wt["status"] == "empty"
+        assert "--working-tree" not in empty_wt["hint"]
+        assert "--commit" in empty_wt["hint"]
+
+        empty_staged = eng.draft_lore(staged=True)
+        assert empty_staged["status"] == "empty"
+        assert "--working-tree" in empty_staged["hint"]
+
+        empty_commit = eng.draft_lore(commit_sha="0000000")
+        assert empty_commit["status"] == "empty"
+        assert "0000000" in empty_commit["hint"]
+        assert "--working-tree" not in empty_commit["hint"]
+
+        # Production symbols lead `symbols_added` and `lore_template`; boilerplate is filtered;
+        # commit B's own Directive is excluded while Commit A's prior Directive is preserved.
+        for ref in (commit_b, "HEAD"):
+            res = eng.draft_lore(commit_sha=ref)
+            assert res["status"] == "ok"
+            added = res["data"]["symbols_added"]
+            assert "ServiceAdapter" in added[:3]
+            assert "build_service_ports" in added[:3]
+            assert "setUp" not in added
+            assert "tearDown" not in added
+            assert "_make_mock_client" not in added
+            assert not any(s.startswith("test_case_") for s in added)
+            assert "ServiceAdapter" in res["data"]["lore_template"]
+
+            priors = res["data"]["prior_directives_to_respect"]
+            assert any("Preserve deterministic port ordering." in p for p in priors)
+            assert not any("Commit B own directive" in p for p in priors)
+
+        # Test-only diff still produces meaningful symbols (and falls back cleanly when only test_* exists)
+        (repo / "tests" / "test_only.py").write_text(
+            "def test_standalone_check() -> None:\n    assert True\n", encoding="utf-8"
+        )
+        _git(repo, "add", "tests/test_only.py")
+        res_test_only = eng.draft_lore(staged=True)
+        assert res_test_only["status"] == "ok"
+        assert "test_standalone_check" in res_test_only["data"]["symbols_added"]
+
+        (repo / "tests" / "test_only.py").write_text(
+            "class CustomTestSuite:\n    def test_standalone_check(self) -> None:\n        assert True\n",
+            encoding="utf-8",
+        )
+        _git(repo, "add", "tests/test_only.py")
+        res_test_class = eng.draft_lore(staged=True)
+        assert res_test_class["status"] == "ok"
+        assert res_test_class["data"]["symbols_added"] == ["CustomTestSuite"]
