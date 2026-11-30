@@ -82,7 +82,8 @@ def _load_ts_language(grammar: str) -> Any | None:
         mod_name, fn_name = spec
         try:
             mod = importlib.import_module(mod_name)
-            return ts.Language(getattr(mod, fn_name)())
+            lang_ctor: Any = ts.Language
+            return lang_ctor(getattr(mod, fn_name)())
         except ImportError:
             pass
 

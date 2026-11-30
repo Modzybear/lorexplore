@@ -125,6 +125,41 @@ def _extract_file_links(rel: str, dtype: str, text: str, known_files: set[str]) 
     return links
 
 
+def _mine_single_doc(
+    repo_root: Path,
+    rel: str,
+    doc_path_set: set[str],
+    basename_to_path: dict[str, str],
+    plan_index: dict[str, list[str]],
+    known_files: set[str],
+) -> tuple[DocRecord, list[DocLinkRecord], list[tuple[str, str]]] | None:
+    full = repo_root / rel
+    if not full.is_file():
+        return None
+    try:
+        text = full.read_text(encoding="utf-8", errors="ignore")[: 512 * 1024]
+    except OSError:
+        return None
+
+    dtype = classify_doc_type(rel) or "doc"
+    tm = _TITLE_RE.search(text[:1500])
+    sb = _SUPERSEDED_BY_RE.search(text[:2500])
+    sup_targets = _resolve_doc_targets(sb.group(1), doc_path_set, basename_to_path, plan_index) if sb else []
+    record = DocRecord(
+        path=rel,
+        doc_type=dtype,
+        title=(tm.group(1).strip() if tm else Path(rel).stem)[:180],
+        status=_detect_status(text),
+        superseded_by_path=sup_targets[0] if sup_targets else None,
+        summary=_extract_summary(text),
+        body=text[:40_000],
+        updated_ts=int(full.stat().st_mtime),
+    )
+    doc_sups, sup_links = _extract_supersessions(rel, text, doc_path_set, basename_to_path, plan_index)
+    file_links = _extract_file_links(rel, dtype, text, known_files)
+    return record, [*sup_links, *file_links], doc_sups
+
+
 def mine_docs(
     repo_root: Path,
     candidate_paths: Sequence[str],
@@ -151,35 +186,12 @@ def mine_docs(
     supersessions: list[tuple[str, str]] = []
 
     for rel in sorted(doc_paths):
-        full = repo_root / rel
-        if not full.is_file():
+        mined = _mine_single_doc(repo_root, rel, doc_path_set, basename_to_path, plan_index, known_files)
+        if mined is None:
             continue
-        try:
-            text = full.read_text(encoding="utf-8", errors="ignore")[: 512 * 1024]
-        except OSError:
-            continue
-
-        dtype = classify_doc_type(rel) or "doc"
-        tm = _TITLE_RE.search(text[:1500])
-        sb = _SUPERSEDED_BY_RE.search(text[:2500])
-        sup_targets = (
-            _resolve_doc_targets(sb.group(1), doc_path_set, basename_to_path, plan_index) if sb else []
-        )
-        docs.append(
-            DocRecord(
-                path=rel,
-                doc_type=dtype,
-                title=(tm.group(1).strip() if tm else Path(rel).stem)[:180],
-                status=_detect_status(text),
-                superseded_by_path=sup_targets[0] if sup_targets else None,
-                summary=_extract_summary(text),
-                body=text[:40_000],
-                updated_ts=int(full.stat().st_mtime),
-            )
-        )
-        doc_sups, sup_links = _extract_supersessions(rel, text, doc_path_set, basename_to_path, plan_index)
+        rec, doc_links, doc_sups = mined
+        docs.append(rec)
+        links.extend(doc_links)
         supersessions.extend(doc_sups)
-        links.extend(sup_links)
-        links.extend(_extract_file_links(rel, dtype, text, known_files))
 
     return docs, links, supersessions

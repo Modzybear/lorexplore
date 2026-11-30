@@ -40,6 +40,16 @@ class _CodeQueryMixin:
     # Tool 1: repo_map
     # ------------------------------------------------------------------
 
+    def _seed_focus_paths(
+        self, files: list[dict[str, Any]], focus_paths: Sequence[str], seed_weights: dict[str, float]
+    ) -> None:
+        for fp in focus_paths:
+            prefix = fp.rstrip("/") + "/"
+            for f in files:
+                path = str(f["path"])
+                if path == fp or path.startswith(prefix) or fp in path:
+                    seed_weights[path] = seed_weights.get(path, 0.0) + 5.0
+
     def _compute_map_seeds(
         self,
         files: list[dict[str, Any]],
@@ -48,12 +58,8 @@ class _CodeQueryMixin:
         repo_id: str,
     ) -> dict[str, float]:
         seed_weights: dict[str, float] = {}
-        for fp in focus_paths or ():
-            prefix = fp.rstrip("/") + "/"
-            for f in files:
-                path = str(f["path"])
-                if path == fp or path.startswith(prefix) or fp in path:
-                    seed_weights[path] = seed_weights.get(path, 0.0) + 5.0
+        if focus_paths:
+            self._seed_focus_paths(files, focus_paths, seed_weights)
         if query:
             for hit in self.store.search_fts_code(query, limit=25, repo_id=repo_id):
                 p = str(hit["file_path"])
@@ -468,6 +474,36 @@ class _CodeQueryMixin:
             )
         return rows
 
+    def _record_bfs_step(
+        self,
+        rows: list[tuple[str, EdgeTuple]],
+        depth_hop: int,
+        seen_edge: set[tuple[str, str, str, str]],
+        visited: set[str],
+        queue: deque[tuple[str, int]],
+        collected: list[dict[str, Any]],
+    ) -> None:
+        for rel_dir, (src_file, src_fq, dst_fq, kind, conf) in rows:
+            sig = (rel_dir, src_fq, dst_fq, kind)
+            if sig in seen_edge:
+                continue
+            seen_edge.add(sig)
+            collected.append(
+                {
+                    "hop": depth_hop,
+                    "direction": rel_dir,
+                    "src_file": src_file,
+                    "src": src_fq,
+                    "dst": dst_fq,
+                    "kind": kind,
+                    "confidence": conf,
+                }
+            )
+            nxt = dst_fq if rel_dir == "callee" else src_fq
+            if nxt not in visited and len(visited) < 200:
+                visited.add(nxt)
+                queue.append((nxt, depth_hop))
+
     def _bfs_graph_edges(
         self, seeds: list[str], direction: str, depth: int, repo_id: str
     ) -> list[dict[str, Any]]:
@@ -481,28 +517,8 @@ class _CodeQueryMixin:
             node, d = queue.popleft()
             if d >= depth:
                 continue
-            for rel_dir, (src_file, src_fq, dst_fq, kind, conf) in self._expand_graph_node(
-                node, direction, out_by_key, in_by_key
-            ):
-                sig = (rel_dir, src_fq, dst_fq, kind)
-                if sig in seen_edge:
-                    continue
-                seen_edge.add(sig)
-                collected.append(
-                    {
-                        "hop": d + 1,
-                        "direction": rel_dir,
-                        "src_file": src_file,
-                        "src": src_fq,
-                        "dst": dst_fq,
-                        "kind": kind,
-                        "confidence": conf,
-                    }
-                )
-                nxt = dst_fq if rel_dir == "callee" else src_fq
-                if nxt not in visited and len(visited) < 200:
-                    visited.add(nxt)
-                    queue.append((nxt, d + 1))
+            rows = self._expand_graph_node(node, direction, out_by_key, in_by_key)
+            self._record_bfs_step(rows, d + 1, seen_edge, visited, queue, collected)
 
         collected.sort(key=lambda r: (r["hop"], 0 if r["confidence"] == "EXTRACTED" else 1, r["src"]))
         return collected
