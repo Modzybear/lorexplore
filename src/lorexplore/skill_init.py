@@ -129,6 +129,23 @@ def _emit_skill_result(res: dict[str, Any], *, as_json: bool) -> None:
     click.echo(f"{verb} lorexplore skill: {res['path']} ({res['bytes']} bytes)")
 
 
+def _validate_init_skill_flags(
+    *, output: Path | None, global_scope: bool, check_only: bool, print_only: bool, force: bool
+) -> None:
+    if output is not None and global_scope:
+        raise click.UsageError("--output cannot be combined with --global.")
+    if check_only and (print_only or force):
+        raise click.UsageError("--check cannot be combined with --print or --force.")
+
+
+def _emit_printed_skill(*, target: str, as_json: bool) -> None:
+    content = load_skill_template()
+    if as_json:
+        click.echo(json.dumps({"status": "ok", "target": target, "content": content}, indent=2))
+    else:
+        click.echo(content, nl=False)
+
+
 @click.command("init-skill")
 @click.option(
     "--target",
@@ -166,20 +183,16 @@ def init_skill_command(
     print_only: bool,
 ) -> None:
     """Install the portable lorexplore agent skill (SKILL.md) for coding agents."""
-    as_json = bool(ctx.obj.get("as_json", False)) if isinstance(ctx.obj, dict) else False
-    if output is not None and global_scope:
-        raise click.UsageError("--output cannot be combined with --global.")
-    if check_only and (print_only or force):
-        raise click.UsageError("--check cannot be combined with --print or --force.")
+    _validate_init_skill_flags(
+        output=output, global_scope=global_scope, check_only=check_only, print_only=print_only, force=force
+    )
+    ctx_obj = ctx.obj if isinstance(ctx.obj, dict) else {}
+    as_json = bool(ctx_obj.get("as_json", False))
     if print_only:
-        content = load_skill_template()
-        if as_json:
-            click.echo(json.dumps({"status": "ok", "target": target, "content": content}, indent=2))
-        else:
-            click.echo(content, nl=False)
+        _emit_printed_skill(target=target, as_json=as_json)
         return
 
-    repo_root = Path(ctx.obj["repo"]) if isinstance(ctx.obj, dict) and "repo" in ctx.obj else Path.cwd()
+    repo_root = Path(ctx_obj["repo"]) if "repo" in ctx_obj else Path.cwd()
     dest = resolve_skill_path(repo_root, target=target, global_scope=global_scope, output=output)
     res = check_skill(dest) if check_only else install_skill(dest, force=force)
     res["target"] = target

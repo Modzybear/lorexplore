@@ -297,8 +297,12 @@ def test_portable_tier_a_regression_gate(eval_fixture_repo: tuple[Path, Path], t
     report = evaluate_suite(repo, cases, db_path=db, read_only=True, trials=3, dataset_label="portable")
 
     # Dedicated `perf-and-mem-gate` enforces strict 50 ms p95 on uninstrumented POSIX runs;
-    # Windows `git.exe` spawn and coverage branch tracing add ~25-40 ms per query on CI VMs.
-    max_p95_ms = 120.0 if (sys.platform == "win32" or sys.gettrace() is not None) else 50.0
+    # Windows `git.exe` spawn and coverage tracing (sys.gettrace or PEP 669 sys.monitoring)
+    # add ~25-40 ms per query on CI VMs.
+    cov_active = sys.gettrace() is not None or (
+        hasattr(sys, "monitoring") and sys.monitoring.get_tool(sys.monitoring.COVERAGE_ID) is not None
+    )
+    max_p95_ms = 120.0 if (sys.platform == "win32" or cov_active) else 50.0
     violations = check_thresholds(
         report,
         min_hit1=0.90,
