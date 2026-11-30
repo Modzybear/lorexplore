@@ -26,4 +26,5 @@ uv run pytest --cov=lorexplore --cov-fail-under=85 tests/
 - **Commits:** Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`). Include Lore trailers (`Directive:`, `Rejected:`) for architectural decisions.
 - **Dependencies:** Core runtime dependencies must use strictly permissive OSI licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `PSF-2.0`). `scripts/check_licenses.py` enforces this in CI.
 - **Merges:** Prefer standard merge commits over squash merges to preserve commit-level development archaeology.
+- **Releases:** Merges to `main` containing `feat:`, `fix:`, `perf:`, or breaking (`!:`) commits automatically build, publish to PyPI via OIDC Trusted Publishing, and tag a GitHub Release (`docs:`, `test:`, `chore:`, `ci:` merges skip publishing). Use the **Release** workflow's manual dispatch (`alpha` / `beta` / `rc` / `stable` / `major`) to promote channels.
 - **Licensing:** Contributions are licensed under `Apache-2.0`.

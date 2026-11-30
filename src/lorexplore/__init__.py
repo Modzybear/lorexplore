@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _dist_version
 from typing import Any
 
 __all__ = ["LoreEngine", "RequestContext", "__version__"]
-__version__ = "0.1.0a1"
+
+
+def _resolve_version() -> str:
+    try:
+        return _dist_version("lorexplore")
+    except PackageNotFoundError:
+        return "0.0.0.dev0"
+
+
+__version__: str = _resolve_version()
 
 
 def __getattr__(name: str) -> Any:

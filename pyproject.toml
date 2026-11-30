@@ -1,10 +1,10 @@
 [build-system]
-requires = ["hatchling>=1.29.0"]
+requires = ["hatchling>=1.29.0", "hatch-vcs>=0.5.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "lorexplore"
-version = "0.1.0a1"
+dynamic = ["version"]
 description = "Local-first codebase intelligence, git archaeology, temporal co-change coupling, and progressive-disclosure MCP/CLI engine."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -73,6 +73,13 @@ eval = [
 [project.scripts]
 lorexplore = "lorexplore.cli:main"
 lxp = "lorexplore.cli:main"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.version.raw-options]
+local_scheme = "no-local-version"
+fallback_version = "0.0.0.dev0"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lorexplore"]

@@ -2,29 +2,80 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      promote:
+        description: "Release channel or explicit SemVer bump"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - alpha
+          - beta
+          - rc
+          - stable
+          - patch
+          - minor
+          - major
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  build-and-sbom:
+  plan-and-build:
     runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      next_tag: ${{ steps.plan.outputs.next_tag }}
+      next_version: ${{ steps.plan.outputs.next_version }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - name: Build sdist and wheel
-        run: uv build
-      - name: Smoke-test wheel execution via uvx
-        run: uvx --from dist/*.whl lorexplore --version
-      - name: Generate CycloneDX SBOM
-        run: uvx cyclonedx-py environment --of JSON -o sbom.json
+      - name: Compute next release version
+        id: plan
+        env:
+          PROMOTE_MODE: ${{ inputs.promote || 'auto' }}
+        run: |
+          uv run --no-project python scripts/compute_next_version.py \
+            --promote "${PROMOTE_MODE}" \
+            --github-output "${GITHUB_OUTPUT}"
+      - name: Tag locally, build wheel & sdist, and smoke-test via uvx
+        if: steps.plan.outputs.should_release == 'true'
+        env:
+          NEXT_TAG: ${{ steps.plan.outputs.next_tag }}
+          NEXT_VERSION: ${{ steps.plan.outputs.next_version }}
+        run: |
+          git tag "${NEXT_TAG}"
+          uv build
+          VERSION_OUT="$(uvx --from dist/*.whl lorexplore --version)"
+          echo "${VERSION_OUT}"
+          echo "${VERSION_OUT}" | grep -Fq "${NEXT_VERSION}"
+      - name: Generate CycloneDX SBOM from runtime environment
+        if: steps.plan.outputs.should_release == 'true'
+        run: |
+          uv sync --no-dev
+          uvx --from cyclonedx-bom cyclonedx-py environment .venv/bin/python --of JSON --output-file sbom.json
       - name: Generate release notes via git-cliff
-        run: uvx git-cliff --latest --strip header -o release_notes.md
+        if: steps.plan.outputs.should_release == 'true'
+        env:
+          NEXT_TAG: ${{ steps.plan.outputs.next_tag }}
+        run: |
+          uvx git-cliff --latest --strip header -o release_notes.md
+          if [ ! -s release_notes.md ]; then
+            printf 'Release %s\n' "${NEXT_TAG}" > release_notes.md
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.plan.outputs.should_release == 'true'
         with:
           name: release-dist
           path: |
@@ -33,9 +84,12 @@ jobs:
             release_notes.md
 
   publish-pypi:
-    needs: build-and-sbom
+    needs: plan-and-build
+    if: needs.plan-and-build.outputs.should_release == 'true'
     runs-on: ubuntu-latest
-    environment: pypi
+    environment:
+      name: pypi
+      url: https://pypi.org/p/lorexplore
     permissions:
       id-token: write
     steps:
@@ -48,7 +102,10 @@ jobs:
         run: uv publish dist-bundle/dist/*
 
   github-release:
-    needs: publish-pypi
+    needs:
+      - plan-and-build
+      - publish-pypi
+    if: needs.plan-and-build.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -57,15 +114,20 @@ jobs:
         with:
           name: release-dist
           path: dist-bundle
-      - name: Create GitHub Release with SBOM & notes
+      - name: Create GitHub Release & tag with SBOM and notes
         env:
           GH_TOKEN: ${{ github.token }}
+          NEXT_TAG: ${{ needs.plan-and-build.outputs.next_tag }}
+          IS_PRERELEASE: ${{ needs.plan-and-build.outputs.prerelease }}
         run: |
           PRERELEASE_FLAG=""
-          case "${GITHUB_REF_NAME}" in
-            *a*|*b*|*rc*) PRERELEASE_FLAG="--prerelease" ;;
-          esac
-          gh release create "${GITHUB_REF_NAME}" dist-bundle/dist/* dist-bundle/sbom.json \
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "${NEXT_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            dist-bundle/dist/* dist-bundle/sbom.json \
             ${PRERELEASE_FLAG} \
-            --title "${GITHUB_REF_NAME}" \
+            --title "${NEXT_TAG}" \
             --notes-file dist-bundle/release_notes.md
