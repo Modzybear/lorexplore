@@ -43,7 +43,7 @@ Issues = "https://github.com/Modzybear/lorexplore/issues"
 
 [project.optional-dependencies]
 polyglot = [
-    "tree-sitter-language-pack>=1.28.0,<2",
+    "tree-sitter-language-pack>=1.28.0,<3",
 ]
 dev = [
     "bandit[toml]>=1.9.4",
